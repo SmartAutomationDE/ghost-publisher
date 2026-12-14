@@ -1,14 +1,11 @@
 import os
-import io
 import json
 import random
 import urllib.parse
 import urllib.request
 from datetime import datetime
 from PIL import Image
-from duckduckgo_search import DDGS
 from google import genai
-from google.genai import types
 from instagrapi import Client
 from instagrapi.types import StoryLink
 
@@ -23,6 +20,7 @@ class GhostPublisher:
         self.gemini_key = os.environ.get("GEMINI_API_KEY")
         self.session_id = os.environ.get("INSTAGRAM_SESSION_ID")
         self.amazon_id = os.environ.get("AMAZON_AFFILIATE_ID", "dein-tag-21")
+        self.pixabay_key = os.environ.get("PIXABAY_API_KEY")
 
     def generate_post_data(self):
         client = genai.Client(api_key=self.gemini_key)
@@ -31,8 +29,7 @@ class GhostPublisher:
             "Wähle ein konkretes Amazon-Gadget (z. B. RGB Lightbar, Stream Deck, mechanische Tastatur, Smart Plug, Nanoleaf). "
             "Antworte NUR als JSON ohne Markdown:\n"
             '{"produktname": "Name", "suchbegriff_amazon": "suchbegriff", '
-            '"bild_suche": "produktname gaming setup", '
-            '"ki_bild_prompt": "Ultra realistic product photo of [product in english] on a dark modern gaming desk, RGB neon lighting, 8k, no text", '
+            '"pixabay_suche": "2 simple english words like gaming setup or keyboard neon", '
             '"caption": "Packender Instagram-Post auf Deutsch mit Emojis & Frage an die Community, OHNE Hashtags/Links, max 320 Zeichen"}'
         )
 
@@ -57,66 +54,45 @@ class GhostPublisher:
         )
         return data, caption, link
 
-    def make_square(self, path):
+    def get_pixabay_photo(self, search_term):
+        if not self.pixabay_key:
+            raise ValueError("PIXABAY_API_KEY fehlt in den GitHub Secrets!")
+        path = "post_image.jpg"
+
+        def query_pixabay(term):
+            q = urllib.parse.quote_plus(term)
+            url = (
+                "https://" + "pixabay.com" + "/api/?key=" + self.pixabay_key.strip()
+                + "&q=" + q + "&image_type=photo&orientation=horizontal&min_width=1000&per_page=20"
+            )
+            with urllib.request.urlopen(url, timeout=15) as r:
+                return json.loads(r.read().decode("utf-8")).get("hits", [])
+
+        hits = query_pixabay(search_term)
+        if not hits:
+            hits = query_pixabay("gaming computer neon")
+        if not hits:
+            raise RuntimeError("Keine Pixabay-Fotos gefunden.")
+
+        photo_url = random.choice(hits)["largeImageURL"]
+        req = urllib.request.Request(photo_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as r, open(path, "wb") as f:
+            f.write(r.read())
+
         img = Image.open(path).convert("RGB")
         w, h = img.size
-        if w < 500 or h < 500:
-            raise ValueError("Zu klein")
         m = min(w, h)
         img = img.crop(((w - m) / 2, (h - m) / 2, (w + m) / 2, (h + m) / 2))
         img = img.resize((1080, 1080), Image.Resampling.LANCZOS)
         img.save(path, quality=95)
+        print(f"Profi-Foto von Pixabay geladen ({search_term})!")
         return path
-
-    def get_image(self, search_term, ai_prompt):
-        path = "post_image.jpg"
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0"}
-
-        try:
-            print(f"Stufe 1: Suche Foto für '{search_term}'...")
-            with DDGS() as ddgs:
-                res = list(ddgs.images(keywords=search_term, region="de-de", size="Large", max_results=12))
-            random.shuffle(res)
-            for item in res:
-                u = item.get("image", "")
-                if not u or any(b in u.lower() for b in ["logo", "icon", "banner", "svg"]):
-                    continue
-                try:
-                    req = urllib.request.Request(u, headers=headers)
-                    with urllib.request.urlopen(req, timeout=12) as r, open(path, "wb") as f:
-                        f.write(r.read())
-                    print("Stufe 1 Erfolg: Echtes Produktfoto geladen!")
-                    return self.make_square(path)
-                except Exception:
-                    continue
-        except Exception as e:
-            print(f"Stufe 1 Hinweis: {e}")
-
-        print("Stufe 2: Erstelle KI-Setup-Foto...")
-        client = genai.Client(api_key=self.gemini_key)
-        for im in ["gemini-2.5-flash-image", "gemini-3.5-flash-image"]:
-            try:
-                r = client.models.generate_content(
-                    model=im,
-                    contents=ai_prompt,
-                    config=types.GenerateContentConfig(response_modalities=["IMAGE"])
-                )
-                for p in r.candidates[0].content.parts:
-                    if p.inline_data:
-                        with open(path, "wb") as f:
-                            f.write(p.inline_data.data)
-                        print(f"Stufe 2 Erfolg: KI-Bild erstellt ({im})!")
-                        return self.make_square(path)
-            except Exception as e:
-                print(f"Modell {im}: {e}")
-
-        raise RuntimeError("Kein hochwertiges Bild verfügbar – Abbruch (kein Müll-Bild gepostet).")
 
     def run(self):
         print(f"--- Ghost Publisher Start ({datetime.now().strftime('%H:%M:%S')}) ---")
         data, caption, link = self.generate_post_data()
         print(f"Produkt: {data['produktname']}")
-        img_path = self.get_image(data['bild_suche'], data['ki_bild_prompt'])
+        img_path = self.get_pixabay_photo(data.get('pixabay_suche', 'gaming setup'))
 
         clean_sess = urllib.parse.unquote(self.session_id.strip()).replace("sessionid=", "")
         cl = Client()
