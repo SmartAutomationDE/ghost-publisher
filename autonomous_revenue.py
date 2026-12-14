@@ -2,7 +2,7 @@ import os
 import json
 import random
 import urllib.parse
-import urllib.request
+import requests
 from datetime import datetime
 from PIL import Image
 from google import genai
@@ -58,6 +58,10 @@ class GhostPublisher:
         if not self.pixabay_key:
             raise ValueError("PIXABAY_API_KEY fehlt in den GitHub Secrets!")
         path = "post_image.jpg"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "application/json"
+        }
 
         def query_pixabay(term):
             q = urllib.parse.quote_plus(term)
@@ -65,19 +69,23 @@ class GhostPublisher:
                 "https://" + "pixabay.com" + "/api/?key=" + self.pixabay_key.strip()
                 + "&q=" + q + "&image_type=photo&orientation=horizontal&min_width=1000&per_page=20"
             )
-            with urllib.request.urlopen(url, timeout=15) as r:
-                return json.loads(r.read().decode("utf-8")).get("hits", [])
+            r = requests.get(url, headers=headers, timeout=15)
+            r.raise_for_status()
+            return r.json().get("hits", [])
 
         hits = query_pixabay(search_term)
         if not hits:
             hits = query_pixabay("gaming computer neon")
         if not hits:
+            hits = query_pixabay("computer keyboard")
+        if not hits:
             raise RuntimeError("Keine Pixabay-Fotos gefunden.")
 
         photo_url = random.choice(hits)["largeImageURL"]
-        req = urllib.request.Request(photo_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as r, open(path, "wb") as f:
-            f.write(r.read())
+        img_resp = requests.get(photo_url, headers={"User-Agent": headers["User-Agent"]}, timeout=15)
+        img_resp.raise_for_status()
+        with open(path, "wb") as f:
+            f.write(img_resp.content)
 
         img = Image.open(path).convert("RGB")
         w, h = img.size
