@@ -1,9 +1,11 @@
 import os
+import io
 import json
 import random
-import urllib.request
 from datetime import datetime
+from PIL import Image, ImageDraw, ImageFont
 from google import genai
+from google.genai import types
 from instagrapi import Client
 
 def load_config():
@@ -48,11 +50,10 @@ class GhostPublisher:
             "Antworte AUSSCHLIESSLICH im folgenden JSON-Format ohne Markdown-Codeblöcke:\n"
             '{"produktname": "Name des Produkts", '
             '"suchbegriff_amazon": "suchbegriff+mit+plus", '
-            '"suchbegriff_bild_englisch": "gaming setup neon desk", '
+            '"bild_prompt_englisch": "Photorealistic close-up product photo of [product] on a modern dark gaming desk with subtle RGB ambient lighting, 8k, studio lighting, no text", '
             '"caption": "Packender Instagram-Post auf Deutsch im lockeren Gamer/Tech-Stil mit passenden Emojis und Call-to-Action, max. 400 Zeichen"}'
         )
 
-        # Probiert automatisch die aktuellsten laufenden Modelle durch
         models_to_try = [
             "gemini-3.5-flash-lite",
             "gemini-3.6-flash",
@@ -63,25 +64,24 @@ class GhostPublisher:
         last_error = None
         for model_name in models_to_try:
             try:
-                print(f"Frage Modell {model_name} an...")
+                print(f"Frage Text-Modell {model_name} an...")
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt
                 )
                 if response and response.text:
-                    print(f"Erfolg mit Modell: {model_name}")
+                    print(f"Erfolg mit Text-Modell: {model_name}")
                     break
             except Exception as e:
-                print(f"Modell {model_name} nicht verfügbar ({e}), wechsle zum nächsten...")
+                print(f"Modell {model_name} nicht verfügbar ({e})...")
                 last_error = e
 
         if not response or not response.text:
-            raise RuntimeError(f"Keines der Gemini-Modelle konnte antworten. Letzter Fehler: {last_error}")
+            raise RuntimeError(f"Keines der Gemini-Modelle konnte antworten: {last_error}")
         
         raw_text = response.text.strip().replace("```json", "").replace("```", "").strip()
         data = json.loads(raw_text)
         
-        # Sauber zusammengesetzter Amazon-Suchlink
         amazon_link = "".join([
             "https://amazon.de",
             "/s?k=",
@@ -99,19 +99,46 @@ class GhostPublisher:
         )
         return data, full_caption
 
-    def download_image(self, english_keyword):
+    def generate_ai_image(self, image_prompt, product_name):
+        """Erstellt mit deinem Gemini/Imagen API-Key ein echtes KI-Produktbild"""
         image_path = "post_image.jpg"
-        clean_kw = english_keyword.replace(" ", ",")
-        url = "".join([
-            "https://loremflickr.com",
-            "/1080/1080/",
-            clean_kw
-        ])
+        client = genai.Client(api_key=self.gemini_key)
         
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req) as response, open(image_path, 'wb') as out_file:
-            out_file.write(response.read())
-            
+        imagen_models = [
+            "imagen-3.0-generate-002",
+            "imagen-4.0-generate-001"
+        ]
+        
+        for img_model in imagen_models:
+            try:
+                print(f"Generiere KI-Bild mit {img_model}...")
+                result = client.models.generate_images(
+                    model=img_model,
+                    prompt=image_prompt,
+                    config=types.GenerateImagesConfig(
+                        number_of_images=1,
+                        output_mime_type="image/jpeg",
+                        aspect_ratio="1:1"
+                    )
+                )
+                for generated_image in result.generated_images:
+                    img = Image.open(io.BytesIO(generated_image.image.image_bytes))
+                    img.save(image_path, quality=95)
+                    print("KI-Bild erfolgreich generiert!")
+                    return image_path
+            except Exception as e:
+                print(f"Bild-Modell {img_model} nicht verfügbar ({e})...")
+
+        # Backup-Grafik, falls Imagen im kostenlosen Tarif gerade limitiert ist
+        print("Erstelle Backup-Grafik mit Produktname...")
+        img = Image.new('RGB', (1080, 1080), color=(15, 18, 28))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([(40, 40), (1040, 1040)], outline=(0, 220, 130), width=6)
+        font_title = ImageFont.load_default(size=46)
+        font_sub = ImageFont.load_default(size=30)
+        draw.text((90, 420), "GAMING & TECH SETUP FIND", fill=(0, 220, 130), font=font_sub)
+        draw.text((90, 490), product_name[:34], fill=(255, 255, 255), font=font_title)
+        img.save(image_path, quality=95)
         return image_path
 
     def post_to_instagram(self, image_path, caption):
@@ -139,9 +166,7 @@ class GhostPublisher:
         data, caption = self.generate_post_data()
         print(f"Gewähltes Produkt: {data['produktname']}")
         
-        image_path = self.download_image(data['suchbegriff_bild_englisch'])
-        print("Bild erfolgreich heruntergeladen.")
-        
+        image_path = self.generate_ai_image(data['bild_prompt_englisch'], data['produktname'])
         self.post_to_instagram(image_path, caption)
 
 if __name__ == '__main__':
