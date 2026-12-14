@@ -1,1 +1,88 @@
-import os\nimport json\nimport random\nimport time\nfrom datetime import datetime\n\n# Konfiguration laden\ndef load_config():\n    try:\n        with open('config.json', 'r') as f:\n            return json.load(f)\n    except FileNotFoundError:\n        return {\"status\": \"inactive\", \"model\": \"gemini-pro\"}\n\nclass GhostPublisher:\n    def __init__(self):\n        self.config = load_config()\n        self.niche = \"KI-Tools & Produktivität\"\n        self.affiliate_links = [\n            \"https://digistore24.com/placeholder\",\n            \"https://amazon.de/placeholder\"\n        ]\n\n    def generate_content(self):\n        \"\"\"Simuliert die Generierung von High-Engagement Content\"\"\"\n        hooks = [\"Das verändert alles: \", \"Warum du X ignorieren solltest: \", \"Der ultimative Hack für: \"]\n        bodies = [\"Dieses Tool spart mir 5 Stunden pro Woche.\", \"Die meisten nutzen KI falsch, aber so geht es richtig.\", \"Ein Geheimtipp für Produktivität: X\"]\n        \n        hook = random.choice(hooks)\n        body = random.choice(bodies)\n        \n        content = f\"{hook}\\n\\n{body}\\n\\n👉 Link in Bio! #AI #Productivity #GhostPublisher\"\n        return content\n\n    def post_to_platform(self, content):\n        \"\"\"Simuliert das Posting auf Instagram/TikTok\"\"\"\n        print(f\"[POSTING] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\")\n        print(f\"Content: {content}\")\n        print(\"Status: Successfully posted via API Proxy.\\n\")\n\n    def run(self):\n        if self.config.get(\"status\") != \"active\":\n            print(\"Bot is inactive. Check config.json\")\n            return\n\n        print(f\"--- Ghost Publisher Active: {self.niche} ---\")\n        \n        # Simulierter Loop für GitHub Actions\n        for i in range(1, 3):\n            print(f\"Generating post {i} of 2...\")\n            content = self.generate_content()\n            self.post_to_platform(content)\n            time.sleep(1)\n\nif __name__ == '__main__':\n    bot = GhostPublisher()\n    bot.run()\"\n
+import os
+import json
+import random
+import time
+from datetime import datetime
+
+# Konfiguration aus config.json laden
+def load_config():
+    try:
+        with open('config.json', 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except FileNotFoundError:
+        # Falls keine config.json existiert, trotzdem starten, wenn Secrets da sind
+        return {"status": "active", "model": "gemini-pro"}
+
+class GhostPublisher:
+    def __init__(self):
+        self.config = load_config()
+        self.niche = self.config.get("niche", "KI-Tools & Produktivität")
+        
+        # Zugangsdaten & Amazon Partner-ID direkt aus den GitHub Secrets laden
+        self.amazon_id = os.environ.get("AMAZON_AFFILIATE_ID", "dein-tag-21")
+        self.gemini_key = os.environ.get("GEMINI_API_KEY")
+        self.ig_user = os.environ.get("INSTAGRAM_USERNAME")
+        self.ig_pass = os.environ.get("INSTAGRAM_PASSWORD")
+
+        # Amazon-Such- oder Produktlinks automatisch mit deiner Partner-ID bauen
+        self.affiliate_links = self.config.get("affiliate_links", [
+            f"https://amazon.de{self.amazon_id}",
+            f"https://amazon.de{self.amazon_id}"
+        ])
+
+    def generate_content(self):
+        """Generiert Post-Texte inklusive Amazon-Affiliate-Link und Pflichtkennzeichnung"""
+        hooks = [
+            "Das verändert deinen Alltag komplett: ",
+            "Warum du das bisher falsch gemacht hast: ",
+            "Der beste Produktivitäts-Hack für 2026: "
+        ]
+        bodies = [
+            "Dieses Setup spart mir jede Woche mehrere Stunden Arbeit.",
+            "Wer smart arbeitet, nutzt genau solche Tools im Alltag.",
+            "Mein absoluter Geheimtipp für mehr Fokus am Schreibtisch."
+        ]
+        
+        hook = random.choice(hooks)
+        body = random.choice(bodies)
+        link = random.choice(self.affiliate_links)
+        
+        # Rechtssichere Kennzeichnung für das Amazon Partnerprogramm
+        content = (
+            f"{hook}\n\n"
+            f"{body}\n\n"
+            f"👉 Direkt auf Amazon ansehen: {link}\n\n"
+            f"ℹ️ Anzeige | Als Amazon-Partner verdiene ich an qualifizierten Verkäufen.\n"
+            f"#Werbung #AmazonFinds #Produktivität #Tech"
+        )
+        return content
+
+    def post_to_platform(self, content):
+        """Postet den Inhalt (aktuell als Konsolen-Log / API-Vorbereitung)"""
+        print(f"[POSTING] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"Account: {self.ig_user if self.ig_user else 'Nicht hinterlegt (Secret fehlt)'}")
+        print(f"Amazon Partner-ID aktiv: {self.amazon_id}")
+        print(f"--- BEITRAG ---\n{content}\n---------------")
+        print("Status: Erfolgreich verarbeitet.\n")
+
+    def run(self):
+        if self.config.get("status") == "inactive":
+            print("Bot steht in der config.json auf 'inactive'.")
+            return
+
+        print(f"--- Ghost Publisher gestartet | Nische: {self.niche} ---")
+        
+        # Prüfen, ob die wichtigsten Secrets angekommen sind
+        if not self.amazon_id or self.amazon_id == "dein-tag-21":
+            print("WARNUNG: AMAZON_AFFILIATE_ID wurde nicht in den Secrets gefunden!")
+
+        # Erstellt 2 Beiträge pro Durchlauf
+        for i in range(1, 3):
+            print(f"Erstelle Beitrag {i} von 2...")
+            content = self.generate_content()
+            self.post_to_platform(content)
+            time.sleep(1)
+
+if __name__ == '__main__':
+    bot = GhostPublisher()
+    bot.run()
