@@ -2,3 +2,4 @@ instagrapi
 google-genai
 requests
 Pillow
+duckduckgo-search
