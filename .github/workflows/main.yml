@@ -2,9 +2,8 @@ name: Ghost Publisher Bot
 
 on:
   schedule:
-    # Läuft alle 6 Stunden (06:00, 12:00, 18:00, 00:00 UTC)
     - cron: '0 */6 * * *'
-  workflow_dispatch: # Ermöglicht den manuellen Start über den "Run workflow" Button
+  workflow_dispatch:
 
 jobs:
   run-bot:
@@ -19,17 +18,14 @@ jobs:
         with:
           python-version: '3.10'
 
+      - name: Debug File Structure
+        run: |
+          echo "Listing all files in the repository to verify location..."
+          find . -maxdepth 3 -not -path '*/.*'
+          
       - name: Install Dependencies
         run: |
-          # Sucht die requirements.txt überall im Repo und installiert sie
-          REQ_PATH=$(find . -name "requirements.txt" | head -n 1)
-          if [ -f "$REQ_PATH" ]; then
-            pip install -r "$REQ_PATH"
-          else
-            echo "requirements.txt not found, trying basic install..."
-            pip install requests selenium playwright google-generativeai python-dotenv scapy
-          fi
-          # Playwright Browser Installation
+          pip install requests selenium playwright google-generativeai python-dotenv scapy
           python -m playwright install chromium
 
       - name: Run Autonomous Revenue Bot
@@ -41,14 +37,17 @@ jobs:
           CONTENT_API_KEY: ${{ secrets.CONTENT_API_KEY }}
           PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
         run: |
-          # Findet den Bot, egal in welchem Unterordner er liegt, und startet ihn dort
-          BOT_PATH=$(find . -name "autonomous_revenue.py" | head -n 1)
-          if [ -z "$BOT_PATH" ]; then
-            echo "ERROR: autonomous_revenue.py not found!"
-            exit 1
+          # Wir versuchen die Datei direkt zu starten. 
+          # Falls sie im Hauptverzeichnis liegt, funktioniert dies sofort.
+          if [ -f "autonomous_revenue.py" ]; then
+            python autonomous_revenue.py
+          else
+            echo "Searching for autonomous_revenue.py in subdirectories..."
+            BOT_PATH=$(find . -name "autonomous_revenue.py" | head -n 1)
+            if [ -z "$BOT_PATH" ]; then
+              echo "CRITICAL ERROR: autonomous_revenue.py not found anywhere in the repo!"
+              exit 1
+            fi
+            echo "Bot found at $BOT_PATH, executing..."
+            python "$BOT_PATH"
           fi
-          
-          DIR_PATH=$(dirname "$BOT_PATH")
-          echo "Bot found at: $BOT_PATH. Switching to $DIR_PATH"
-          cd "$DIR_PATH"
-          python autonomous_revenue.py
