@@ -9,10 +9,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: '3.10'
 
@@ -23,10 +23,11 @@ jobs:
 
       - name: Execute Bot
         env:
-          CONTENT_API_KEY: ${{ secrets.CONTENT_API_KEY }}
-          PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
+          INSTAGRAM_USERNAME: ${{ secrets.INSTAGRAM_USERNAME }}
+          INSTAGRAM_PASSWORD: ${{ secrets.INSTAGRAM_PASSWORD }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AMAZON_AFFILIATE_ID: ${{ secrets.AMAZON_AFFILIATE_ID }}
         run: |
-          # Suche die Datei im gesamten Verzeichnis und führe die erste gefundene aus
           BOT_PATH=$(find . -name 'autonomous_revenue.py' | head -n 1)
           if [ -z "$BOT_PATH" ]; then
             echo "Error: autonomous_revenue.py not found!"
