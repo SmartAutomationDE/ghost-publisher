@@ -1,24 +1,27 @@
 name: Ghost Publisher
+
 on:
   schedule:
-    - cron: '0 6* * * *'
+    - cron: '0 6 * * *'
   workflow_dispatch:
+
 jobs:
   run-bot:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout code
         uses: actions/checkout@v4
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+
       - name: Debug Paths
         run: |
           echo "Current directory: $(pwd)"
-          echo "Listing all files recursively:"
-          ls -R"
           ls -R
+
       - name: Install Dependencies
         run: |
           if [ -f requirements.txt ]; then
@@ -27,9 +30,14 @@ jobs:
             echo "requirements.txt not found in root, searching..."
             find . -name "requirements.txt" -exec pip install -r {} \;
           fi
-      - name: Execute Bot
-        run: python autonomous_revenue.py
+
+      - name: Run Bot
         env:
           INSTAGRAM_USERNAME: ${{ secrets.INSTAGRAM_USERNAME }}
           INSTAGRAM_PASSWORD: ${{ secrets.INSTAGRAM_PASSWORD }}
+          AMAZON_AFFILIATE_ID: ${{ secrets.AMAZON_AFFILIATE_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CONTENT_API_KEY: ${{ secrets.CONTENT_API_KEY }}
+          PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
+        run: |
+          python autonomous_revenue.py
