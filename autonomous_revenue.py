@@ -50,7 +50,7 @@ class GhostPublisher:
             "Antworte AUSSCHLIESSLICH im folgenden JSON-Format ohne Markdown-Codeblöcke:\n"
             '{"produktname": "Name des Produkts", '
             '"suchbegriff_amazon": "kurzer suchbegriff", '
-            '"bild_suchbegriff": "mechanical keyboard", '
+            '"bild_suchbegriff": "gaming setup neon", '
             '"caption": "Packender Instagram-Post auf Deutsch im lockeren Gamer/Tech-Stil mit passenden Emojis und Frage an die Community, OHNE Hashtags und OHNE Links im Text, max. 320 Zeichen"}'
         )
 
@@ -82,7 +82,7 @@ class GhostPublisher:
         # Sauberer Amazon-Link für den Story-Sticker
         query_encoded = urllib.parse.quote_plus(data['suchbegriff_amazon'])
         amazon_link = "".join([
-            "https://amazon.de",
+            "https://", "www.", "amazon.de",
             "/s?k=",
             query_encoded,
             "&tag=",
@@ -99,17 +99,17 @@ class GhostPublisher:
         return data, full_caption, amazon_link
 
     def get_real_photo(self, search_query, product_name):
-        """Lädt ein echtes Foto von Wikimedia Commons herunter (mit automatischem Backup)"""
+        """Lädt ein echtes Foto von Wikimedia Commons herunter"""
         image_path = "post_image.jpg"
         headers = {"User-Agent": "GhostPublisherBot/1.0 (https://github.com)"}
         
         def search_wikimedia(term):
             q = urllib.parse.quote(term)
             api_url = "".join([
-                "https://wikimedia.org",
+                "https://", "commons.", "wikimedia.org",
                 "/w/api.php?action=query&generator=search&gsrsearch=filetype:bitmap+",
                 q,
-                "&gsrnamespace=6&gsrlimit=15&prop=imageinfo&iiprop=url|size&iiurlwidth=1080&format=json"
+                "&gsrnamespace=6&gsrlimit=20&prop=imageinfo&iiprop=url|size&iiurlwidth=1080&format=json"
             ])
             req = urllib.request.Request(api_url, headers=headers)
             with urllib.request.urlopen(req, timeout=15) as resp:
@@ -118,21 +118,23 @@ class GhostPublisher:
             valid_urls = []
             for p in pages.values():
                 info = p.get("imageinfo", [{}])[0]
-                if info.get("width", 0) >= 800 and info.get("height", 0) >= 600:
+                if info.get("width", 0) >= 600 and info.get("height", 0) >= 400:
                     thumb = info.get("thumburl") or info.get("url")
                     if thumb and thumb.lower().endswith((".jpg", ".jpeg", ".png")):
                         valid_urls.append(thumb)
             return valid_urls
 
         try:
+            print(f"Suche echtes Foto für: {search_query}...")
             urls = search_wikimedia(search_query)
             if not urls:
-                urls = search_wikimedia("gaming setup computer")
+                urls = search_wikimedia("gaming setup")
             if not urls:
                 urls = search_wikimedia("computer keyboard")
 
             if urls:
                 photo_url = random.choice(urls)
+                print(f"Lade Foto herunter: {photo_url}")
                 img_req = urllib.request.Request(photo_url, headers=headers)
                 with urllib.request.urlopen(img_req, timeout=20) as img_resp, open(image_path, "wb") as f:
                     f.write(img_resp.read())
@@ -145,12 +147,12 @@ class GhostPublisher:
                 img = img.crop((left, top, left + min_dim, top + min_dim))
                 img = img.resize((1080, 1080), Image.Resampling.LANCZOS)
                 img.save(image_path, quality=95)
-                print(f"Echtes Foto von Wikimedia geladen ({search_query}).")
+                print("Echtes Foto erfolgreich vorbereitet!")
                 return image_path
         except Exception as e:
-            print(f"Bildsuche Hinweis ({e}), nutze Backup-Grafik...")
+            print(f"Bildsuche Fehler ({e}), nutze Backup-Grafik...")
 
-        # Notfall-Backup, falls Wikimedia kurz nicht erreichbar ist
+        # Notfall-Backup
         img = Image.new('RGB', (1080, 1080), color=(15, 18, 28))
         draw = ImageDraw.Draw(img)
         draw.rectangle([(40, 40), (1040, 1040)], outline=(0, 220, 130), width=6)
