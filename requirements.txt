@@ -3,3 +3,4 @@ google-genai
 requests
 Pillow
 huggingface-hub
+curl_cffi
