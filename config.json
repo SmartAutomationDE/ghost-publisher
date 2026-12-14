@@ -1,0 +1,5 @@
+{
+  "openai_api_key": "${{ secrets.GEMINI_API_KEY }}",
+  "model": "gemini-pro",
+  "status": "active"
+}
