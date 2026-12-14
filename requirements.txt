@@ -1,0 +1,6 @@
+requests
+selenium
+playwright
+google-generativeai
+python-dotenv
+scapy
