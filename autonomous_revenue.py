@@ -116,7 +116,7 @@ class GhostPublisher:
         return image_path
 
     def get_high_quality_image(self, search_term, ai_prompt):
-        """1. Echtes Produkt-/Setup-Foto via DuckDuckGo | 2. Fallback: Echter KI-Bildgenerator (Imagen/Gemini) | Keine Müll-Grafiken!"""
+        """1. Echtes Produkt-/Setup-Foto via DuckDuckGo | 2. Fallback: Echter KI-Bildgenerator | Keine Müll-Grafiken!"""
         image_path = "post_image.jpg"
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -152,11 +152,10 @@ class GhostPublisher:
         except Exception as e:
             print(f"Stufe 1 Hinweis: {e}")
 
-        # STUFE 2: KI-Bildgenerator mit Fotorealismus-Prompt (falls kein echtes Foto gefunden wurde)
+        # STUFE 2: KI-Bildgenerator mit Fotorealismus-Prompt
         print("Stufe 2: Starte KI-Bildgenerator mit Setup-Prompt...")
         client = genai.Client(api_key=self.gemini_key)
         
-        # Versuch A: Gemini Native Image Generation
         for img_model in ["gemini-2.5-flash-image", "gemini-3.5-flash-image"]:
             try:
                 response = client.models.generate_content(
@@ -174,7 +173,6 @@ class GhostPublisher:
             except Exception as e:
                 print(f"Bild-Modell {img_model} übersprungen ({e})...")
 
-        # Versuch B: Imagen Modell
         for imagen_model in ["imagen-3.0-generate-002", "imagen-4.0-generate-001"]:
             try:
                 result = client.models.generate_images(
@@ -231,6 +229,6 @@ class GhostPublisher:
             print("Bot steht auf inactive.")
             return
 
-print(f"--- Ghost Publisher Start ({datetime.now().strftime('%H:%M:%S')}) ---")
-data, caption, amazon_link = self.generate_post_data()
+        print(f"--- Ghost Publisher Start ({datetime.now().strftime('%H:%M:%S')}) ---")
+        data, caption, amazon_link = self.generate_post_data()
 print(f"Produkt: {data['produktname']} | Link: {amazon_link}")
