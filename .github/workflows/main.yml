@@ -1,8 +1,6 @@
-name: Ghost Publisher Bot
+name: Ghost Publisher
 on:
   workflow_dispatch:
-  schedule:
-    - '0 6 * * *'
 
 jobs:
   run-bot:
@@ -17,19 +15,10 @@ jobs:
           python-version: '3.10'
 
       - name: Install dependencies
-        run: |
-          pip install -r requirements.txt || pip install requests selenium playwright google-generativeai python-dotenv scapy
+        run: pip install -r requirements.txt || pip install requests selenium playwright google-generativeai python-dotenv scapy
 
-      - name: Find and Execute Bot
-        run: |
-          echo "Searching for bot file..."
-          FILE_PATH=$(find . -name "autonomous_revenue.py" | head -n 1)
-          if [ -z "$FILE_PATH" ]; then
-            echo "CRITICAL ERROR: autonomous_revenue.py not found in any directory!"
-            exit 1
-          fi
-          echo "Found bot at: $FILE_PATH"
-          python3 "$FILE_PATH"
+      - name: Execute Bot
+        run: python3 autonomous_revenue.py
         env:
           INSTAGRAM_USERNAME: ${{ secrets.INSTAGRAM_USERNAME }}
           INSTAGRAM_PASSWORD: ${{ secrets.INSTAGRAM_PASSWORD }}
