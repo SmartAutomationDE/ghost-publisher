@@ -2,10 +2,12 @@ import os
 import json
 import random
 import urllib.parse
+import urllib.request
 from datetime import datetime
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 from google import genai
 from instagrapi import Client
+from instagrapi.types import StoryLink
 
 def load_config():
     try:
@@ -47,8 +49,9 @@ class GhostPublisher:
             "(z. B. RGB-Lightbars, mechanische Tastaturen, Stream-Decks, Smart-Plugs, Headset-Ständer, Kabelmanagement, Mini-LED-Panels). "
             "Antworte AUSSCHLIESSLICH im folgenden JSON-Format ohne Markdown-Codeblöcke:\n"
             '{"produktname": "Name des Produkts", '
-            '"suchbegriff_amazon": "suchbegriff+mit+plus", '
-            '"caption": "Packender Instagram-Post auf Deutsch im lockeren Gamer/Tech-Stil mit passenden Emojis und Call-to-Action, max. 400 Zeichen"}'
+            '"suchbegriff_amazon": "kurzer suchbegriff", '
+            '"bild_suchbegriff": "2 simple english nouns like mechanical keyboard or gaming computer", '
+            '"caption": "Packender Instagram-Post auf Deutsch im lockeren Gamer/Tech-Stil mit passenden Emojis und Frage an die Community, OHNE Hashtags und OHNE Links im Text, max. 320 Zeichen"}'
         )
 
         models_to_try = [
@@ -61,68 +64,92 @@ class GhostPublisher:
         last_error = None
         for model_name in models_to_try:
             try:
-                print(f"Frage Text-Modell {model_name} an...")
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt
                 )
                 if response and response.text:
-                    print(f"Erfolg mit Text-Modell: {model_name}")
                     break
             except Exception as e:
-                print(f"Modell {model_name} nicht verfügbar ({e})...")
                 last_error = e
 
         if not response or not response.text:
-            raise RuntimeError(f"Keines der Gemini-Modelle konnte antworten: {last_error}")
+            raise RuntimeError(f"Gemini Fehler: {last_error}")
         
         raw_text = response.text.strip().replace("```json", "").replace("```", "").strip()
         data = json.loads(raw_text)
         
+        # Sauberer Amazon-Link für den Story-Sticker
+        query_encoded = urllib.parse.quote_plus(data['suchbegriff_amazon'])
         amazon_link = "".join([
             "https://amazon.de",
             "/s?k=",
-            data['suchbegriff_amazon'],
+            query_encoded,
             "&tag=",
-            self.amazon_id
+            self.amazon_id.strip()
         ])
         
+        # Cleanes Feed-Posting mit Hinweis auf die Story
         full_caption = (
             f"{data['caption']}\n\n"
-            f"🎮 Setup-Upgrade: {data['produktname']}\n"
-            f"👉 Direkt auf Amazon checken: {amazon_link}\n\n"
-            f"ℹ️ Anzeige | Als Amazon-Partner verdiene ich an qualifizierten Verkäufen.\n"
-            f"#Werbung #GamingSetup #SmartHome #TechGadgets #GamerLife #AmazonFinds"
+            f"🎮 Setup-Tipp: {data['produktname']}\n"
+            f"📲 Direktlink zum Produkt findest du jetzt in der Story!\n\n"
+            f"#Anzeige #GamingSetup #SmartHome #TechGadgets #DeskSetup #GamerLife"
         )
-        return data, full_caption
+        return data, full_caption, amazon_link
 
-    def create_post_image(self, product_name):
-        """Erstellt eine saubere 1080x1080 Gaming/Tech-Produkt-Grafik"""
+    def get_real_photo(self, search_query):
+        """Lädt ein echtes Foto von Wikimedia Commons herunter (ohne API-Key nötig)"""
         image_path = "post_image.jpg"
-        img = Image.new('RGB', (1080, 1080), color=(15, 18, 28))
-        draw = ImageDraw.Draw(img)
+        headers = {"User-Agent": "GhostPublisherBot/1.0 (https://github.com)"}
         
-        # Moderner Neon-Rahmen & Akzente
-        draw.rectangle([(40, 40), (1040, 1040)], outline=(0, 220, 130), width=6)
-        draw.rectangle([(40, 40), (1040, 140)], fill=(25, 30, 45))
-        
-        font_header = ImageFont.load_default(size=28)
-        font_title = ImageFont.load_default(size=48)
-        font_sub = ImageFont.load_default(size=32)
-        
-        draw.text((80, 75), "GAMING & TECH SETUP FIND", fill=(0, 220, 130), font=font_header)
-        draw.text((80, 430), "SETUP-UPGRADE DES TAGES:", fill=(160, 175, 200), font=font_sub)
-        draw.text((80, 500), product_name[:32], fill=(255, 255, 255), font=font_title)
-        draw.text((80, 920), "Link zum Produkt in der Beschreibung", fill=(0, 220, 130), font=font_sub)
-        
+        def search_wikimedia(term):
+            q = urllib.parse.quote(term)
+            api_url = "".join([
+                "https://wikimedia.org",
+                "/w/api.php?action=query&generator=search&gsrsearch=filetype:bitmap+",
+                q,
+                "&gsrnamespace=6&gsrlimit=15&prop=imageinfo&iiprop=url|size&iiurlwidth=1080&format=json"
+            ])
+            req = urllib.request.Request(api_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+            pages = res.get("query", {}).get("pages", {})
+            valid_urls = []
+            for p in pages.values():
+                info = p.get("imageinfo", [{}])[0]
+                if info.get("width", 0) >= 800 and info.get("height", 0) >= 600:
+                    thumb = info.get("thumburl") or info.get("url")
+                    if thumb and thumb.lower().endswith((".jpg", ".jpeg", ".png")):
+                        valid_urls.append(thumb)
+            return valid_urls
+
+        urls = search_wikimedia(search_query)
+        if not urls:
+            urls = search_wikimedia("gaming setup computer")
+
+        photo_url = random.choice(urls)
+        img_req = urllib.request.Request(photo_url, headers=headers)
+        with urllib.request.urlopen(img_req, timeout=20) as img_resp, open(image_path, "wb") as f:
+            f.write(img_resp.read())
+
+        # Auf perfektes Instagram-Format 1080x1080 zuschneiden
+        img = Image.open(image_path).convert("RGB")
+        width, height = img.size
+        min_dim = min(width, height)
+        left = (width - min_dim) / 2
+        top = (height - min_dim) / 2
+        img = img.crop((left, top, left + min_dim, top + min_dim))
+        img = img.resize((1080, 1080), Image.Resampling.LANCZOS)
         img.save(image_path, quality=95)
+        
+        print(f"Echtes Foto geladen ({search_query}).")
         return image_path
 
-    def post_to_instagram(self, image_path, caption):
+    def post_to_instagram(self, image_path, caption, amazon_link):
         if not self.session_id:
             raise ValueError("INSTAGRAM_SESSION_ID fehlt in den GitHub Secrets!")
 
-        # Entfernt Leerzeichen und wandelt %3A sauber in Doppelpunkte um
         clean_session = urllib.parse.unquote(self.session_id.strip())
         if clean_session.startswith("sessionid="):
             clean_session = clean_session.replace("sessionid=", "", 1)
@@ -130,26 +157,35 @@ class GhostPublisher:
         cl = Client()
         cl.delay_range = [2, 5]
         
-        print("Logge über bereinigte Instagram Session-ID ein...")
+        print("Logge bei Instagram ein...")
         cl.login_by_sessionid(clean_session)
         
-        print("Lade Beitrag auf Instagram hoch...")
+        print("Veröffentliche Beitrag im Feed...")
         media = cl.photo_upload(image_path, caption)
-        print(f"ERFOLG! Beitrag ist online. Media-ID: {media.pk}")
+        print(f"Feed-Post online! ID: {media.pk}")
+
+        # Story mit echtem, anklickbarem Amazon-Link-Sticker posten
+        try:
+            print("Veröffentliche Story mit anklickbarem Amazon-Link...")
+            cl.photo_upload_to_story(
+                image_path,
+                links=[StoryLink(webUri=amazon_link)]
+            )
+            print("Story mit anklickbarem Link ist online!")
+        except Exception as e:
+            print(f"Story-Upload Hinweis: {e}")
 
     def run(self):
         if self.config.get("status") != "active":
-            print("Bot steht in der config.json auf 'inactive'.")
+            print("Bot steht auf inactive.")
             return
 
         print(f"--- Ghost Publisher Start ({datetime.now().strftime('%H:%M:%S')}) ---")
-        print(f"Gewählte Nische: {self.current_niche}")
+        data, caption, amazon_link = self.generate_post_data()
+        print(f"Produkt: {data['produktname']} | Link: {amazon_link}")
         
-        data, caption = self.generate_post_data()
-        print(f"Gewähltes Produkt: {data['produktname']}")
-        
-        image_path = self.create_post_image(data['produktname'])
-        self.post_to_instagram(image_path, caption)
+        image_path = self.get_real_photo(data['bild_suchbegriff'])
+        self.post_to_instagram(image_path, caption, amazon_link)
 
 if __name__ == '__main__':
     bot = GhostPublisher()
