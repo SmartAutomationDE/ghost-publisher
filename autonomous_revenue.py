@@ -1,11 +1,14 @@
 import os
+import io
 import json
 import random
 import urllib.parse
 import urllib.request
 from datetime import datetime
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
+from duckduckgo_search import DDGS
 from google import genai
+from google.genai import types
 from instagrapi import Client
 from instagrapi.types import StoryLink
 
@@ -46,11 +49,12 @@ class GhostPublisher:
             f"Du bist ein erfolgreicher deutscher Instagram-Creator für Gamer und Technik-Fans. "
             f"Dein aktuelles Thema für diesen Post ist: '{self.current_niche}'. "
             "Wähle ein konkretes, gefragtes Produkt oder Gadget aus diesem Bereich, das auf Amazon beliebt ist "
-            "(z. B. RGB-Lightbars, mechanische Tastaturen, Stream-Decks, Smart-Plugs, Headset-Ständer, Kabelmanagement, Mini-LED-Panels). "
+            "(z. B. Govee RGB Lightbar, Keychron mechanische Tastatur, Elgato Stream Deck, Philips Hue Play, Nanoleaf Shapes, Headset-Ständer RGB). "
             "Antworte AUSSCHLIESSLICH im folgenden JSON-Format ohne Markdown-Codeblöcke:\n"
             '{"produktname": "Name des Produkts", '
             '"suchbegriff_amazon": "kurzer suchbegriff", '
-            '"subreddit": "battlestations oder MechanicalKeyboards oder smarthome oder DeskSetup", '
+            '"bild_suche": "produktname desk setup aesthetic", '
+            '"ki_bild_prompt": "Ultra realistic professional product photography of [exact product in english] placed on a sleek dark modern gaming desk, ambient RGB neon backlight, cinematic moody lighting, 85mm lens, sharp focus, 8k, no text, no watermark", '
             '"caption": "Packender Instagram-Post auf Deutsch im lockeren Gamer/Tech-Stil mit passenden Emojis und Frage an die Community, OHNE Hashtags und OHNE Links im Text, max. 320 Zeichen"}'
         )
 
@@ -79,7 +83,6 @@ class GhostPublisher:
         raw_text = response.text.strip().replace("```json", "").replace("```", "").strip()
         data = json.loads(raw_text)
         
-        # Sauberer Amazon-Link für den Story-Sticker
         query_encoded = urllib.parse.quote_plus(data['suchbegriff_amazon'])
         amazon_link = "".join([
             "https://", "www.", "amazon.de",
@@ -89,7 +92,6 @@ class GhostPublisher:
             self.amazon_id.strip()
         ])
         
-        # Cleanes Feed-Posting mit Hinweis auf die Story
         full_caption = (
             f"{data['caption']}\n\n"
             f"🎮 Setup-Tipp: {data['produktname']}\n"
@@ -98,65 +100,103 @@ class GhostPublisher:
         )
         return data, full_caption, amazon_link
 
-    def get_real_photo(self, subreddit_choice, product_name):
-        """Lädt echte hochauflösende Setup-Fotos aus Tech/Gaming-Communities (ohne API-Key)"""
+    def prepare_square_image(self, image_path):
+        """Schneidet das Bild sauber auf 1080x1080 für Instagram zu"""
+        img = Image.open(image_path).convert("RGB")
+        width, height = img.size
+        if width < 500 or height < 500:
+            raise ValueError("Bildauflösung zu gering")
+
+        min_dim = min(width, height)
+        left = (width - min_dim) / 2
+        top = (height - min_dim) / 2
+        img = img.crop((left, top, left + min_dim, top + min_dim))
+        img = img.resize((1080, 1080), Image.Resampling.LANCZOS)
+        img.save(image_path, quality=95)
+        return image_path
+
+    def get_high_quality_image(self, search_term, ai_prompt):
+        """1. Echtes Produkt-/Setup-Foto via DuckDuckGo | 2. Fallback: Echter KI-Bildgenerator (Imagen/Gemini) | Keine Müll-Grafiken!"""
         image_path = "post_image.jpg"
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         }
-        
-        # Sauberen Subreddit-Namen wählen
-        allowed_subs = ["battlestations", "DeskSetup", "MechanicalKeyboards", "smarthome", "setups"]
-        sub = subreddit_choice.strip().replace("r/", "").split()[0]
-        if sub not in allowed_subs:
-            sub = random.choice(allowed_subs)
 
+        # STUFE 1: Echtes Foto zum Produkt suchen
         try:
-            api_url = "".join([
-                "https://", "www.", "reddit.com",
-                "/r/", sub, "/hot.json?limit=35"
-            ])
-            print(f"Suche echtes Setup-Foto in r/{sub}...")
-            req = urllib.request.Request(api_url, headers=headers)
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                res = json.loads(resp.read().decode("utf-8"))
+            print(f"Stufe 1: Suche echtes Setup-Foto für '{search_term}'...")
+            with DDGS() as ddgs:
+                results = list(ddgs.images(
+                    keywords=search_term,
+                    region="de-de",
+                    safesearch="moderate",
+                    size="Large",
+                    max_results=15
+                ))
 
-            posts = res.get("data", {}).get("children", [])
-            valid_urls = []
-            for post in posts:
-                p_data = post.get("data", {})
-                url = p_data.get("url", "")
-                if not p_data.get("over_18") and url.lower().endswith((".jpg", ".jpeg", ".png")):
-                    valid_urls.append(url)
+            random.shuffle(results)
+            for item in results:
+                img_url = item.get("image")
+                if not img_url or any(bad in img_url.lower() for bad in ["logo", "icon", "banner", "svg"]):
+                    continue
+                try:
+                    req = urllib.request.Request(img_url, headers=headers)
+                    with urllib.request.urlopen(req, timeout=12) as resp, open(image_path, "wb") as f:
+                        f.write(resp.read())
 
-            if valid_urls:
-                photo_url = random.choice(valid_urls)
-                print(f"Lade Foto herunter: {photo_url}")
-                img_req = urllib.request.Request(photo_url, headers=headers)
-                with urllib.request.urlopen(img_req, timeout=20) as img_resp, open(image_path, "wb") as f:
-                    f.write(img_resp.read())
-
-                img = Image.open(image_path).convert("RGB")
-                width, height = img.size
-                min_dim = min(width, height)
-                left = (width - min_dim) / 2
-                top = (height - min_dim) / 2
-                img = img.crop((left, top, left + min_dim, top + min_dim))
-                img = img.resize((1080, 1080), Image.Resampling.LANCZOS)
-                img.save(image_path, quality=95)
-                print("Echtes High-End Setup-Foto erfolgreich vorbereitet!")
-                return image_path
+                    self.prepare_square_image(image_path)
+                    print(f"ERFOLG (Stufe 1): Echtes Produktfoto geladen! ({img_url})")
+                    return image_path
+                except Exception:
+                    continue
         except Exception as e:
-            print(f"Community-Foto Hinweis ({e}), nutze Backup-Grafik...")
+            print(f"Stufe 1 Hinweis: {e}")
 
-        # Notfall-Backup
-        img = Image.new('RGB', (1080, 1080), color=(15, 18, 28))
-        draw = ImageDraw.Draw(img)
-        draw.rectangle([(40, 40), (1040, 1040)], outline=(0, 220, 130), width=6)
-        font_title = ImageFont.load_default(size=48)
-        draw.text((80, 500), product_name[:32], fill=(255, 255, 255), font=font_title)
-        img.save(image_path, quality=95)
-        return image_path
+        # STUFE 2: KI-Bildgenerator mit Fotorealismus-Prompt (falls kein echtes Foto gefunden wurde)
+        print("Stufe 2: Starte KI-Bildgenerator mit Setup-Prompt...")
+        client = genai.Client(api_key=self.gemini_key)
+        
+        # Versuch A: Gemini Native Image Generation
+        for img_model in ["gemini-2.5-flash-image", "gemini-3.5-flash-image"]:
+            try:
+                response = client.models.generate_content(
+                    model=img_model,
+                    contents=ai_prompt,
+                    config=types.GenerateContentConfig(response_modalities=["IMAGE"])
+                )
+                for part in response.candidates[0].content.parts:
+                    if part.inline_data is not None:
+                        with open(image_path, "wb") as f:
+                            f.write(part.inline_data.data)
+                        self.prepare_square_image(image_path)
+                        print(f"ERFOLG (Stufe 2): Hochauflösendes KI-Produktfoto mit {img_model} erstellt!")
+                        return image_path
+            except Exception as e:
+                print(f"Bild-Modell {img_model} übersprungen ({e})...")
+
+        # Versuch B: Imagen Modell
+        for imagen_model in ["imagen-3.0-generate-002", "imagen-4.0-generate-001"]:
+            try:
+                result = client.models.generate_images(
+                    model=imagen_model,
+                    prompt=ai_prompt,
+                    config=types.GenerateImagesConfig(
+                        number_of_images=1,
+                        output_mime_type="image/jpeg",
+                        aspect_ratio="1:1"
+                    )
+                )
+                for generated_image in result.generated_images:
+                    with open(image_path, "wb") as f:
+                        f.write(generated_image.image.image_bytes)
+                    self.prepare_square_image(image_path)
+                    print(f"ERFOLG (Stufe 2): KI-Produktfoto mit {imagen_model} erstellt!")
+                    return image_path
+            except Exception as e:
+                print(f"Imagen-Modell {imagen_model} übersprungen ({e})...")
+
+        # STUFE 3: Kein Müll-Bild posten! Lieber sauber abbrechen.
+        raise RuntimeError("ABBRUCH: Weder echtes Foto noch KI-Bild verfügbar – kein Müll-Bild gepostet!")
 
     def post_to_instagram(self, image_path, caption, amazon_link):
         if not self.session_id:
@@ -176,7 +216,6 @@ class GhostPublisher:
         media = cl.photo_upload(image_path, caption)
         print(f"Feed-Post online! ID: {media.pk}")
 
-        # Story mit echtem, anklickbarem Amazon-Link-Sticker posten
         try:
             print("Veröffentliche Story mit anklickbarem Amazon-Link...")
             cl.photo_upload_to_story(
@@ -192,13 +231,6 @@ class GhostPublisher:
             print("Bot steht auf inactive.")
             return
 
-        print(f"--- Ghost Publisher Start ({datetime.now().strftime('%H:%M:%S')}) ---")
-        data, caption, amazon_link = self.generate_post_data()
-        print(f"Produkt: {data['produktname']} | Link: {amazon_link}")
-        
-        image_path = self.get_real_photo(data.get('subreddit', 'battlestations'), data['produktname'])
-        self.post_to_instagram(image_path, caption, amazon_link)
-
-if __name__ == '__main__':
-    bot = GhostPublisher()
-    bot.run()
+print(f"--- Ghost Publisher Start ({datetime.now().strftime('%H:%M:%S')}) ---")
+data, caption, amazon_link = self.generate_post_data()
+print(f"Produkt: {data['produktname']} | Link: {amazon_link}")
