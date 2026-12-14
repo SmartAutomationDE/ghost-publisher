@@ -24,7 +24,6 @@ def load_config():
 class GhostPublisher:
     def __init__(self):
         self.config = load_config()
-        # Wählt bei jedem Durchlauf zufällig einen Schwerpunkt aus deinen 3 Nischen
         self.niches = self.config.get("niches", [
             "Smart Home Beleuchtung & Automation",
             "Coole Technik-Gadgets für den Schreibtisch",
@@ -65,7 +64,8 @@ class GhostPublisher:
         data = json.loads(raw_text)
         
         # Funktionierender Amazon-Suchlink mit deiner Partner-ID
-        amazon_link = f"https://amazon.de{data['suchbegriff_amazon']}&tag={self.amazon_id}"
+        amazon_base = "https://amazon.de"
+        amazon_link = amazon_base + data['suchbegriff_amazon'] + "&tag=" + self.amazon_id
         
         full_caption = (
             f"{data['caption']}\n\n"
@@ -80,7 +80,8 @@ class GhostPublisher:
         """Lädt automatisch ein passendes quadratisches 1080x1080 Bild für Instagram herunter"""
         image_path = "post_image.jpg"
         clean_kw = english_keyword.replace(" ", ",")
-        url = f"https://loremflickr.com{clean_kw}"
+        img_base = "https://loremflickr.com"
+        url = img_base + clean_kw
         
         req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
         with urllib.request.urlopen(req) as response, open(image_path, 'wb') as out_file:
@@ -104,7 +105,7 @@ class GhostPublisher:
         print(f"ERFOLG! Beitrag ist online. Media-ID: {media.pk}")
 
     def run(self):
-        if self.config.get("status") == "inactive":
+        if self.config.get("status") != "active":
             print("Bot steht in der config.json auf 'inactive'.")
             return
 
