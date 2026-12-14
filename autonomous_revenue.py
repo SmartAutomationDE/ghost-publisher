@@ -1,6 +1,7 @@
 import os
 import json
 import random
+import urllib.parse
 from datetime import datetime
 from PIL import Image, ImageDraw, ImageFont
 from google import genai
@@ -121,11 +122,16 @@ class GhostPublisher:
         if not self.session_id:
             raise ValueError("INSTAGRAM_SESSION_ID fehlt in den GitHub Secrets!")
 
+        # Entfernt Leerzeichen und wandelt %3A sauber in Doppelpunkte um
+        clean_session = urllib.parse.unquote(self.session_id.strip())
+        if clean_session.startswith("sessionid="):
+            clean_session = clean_session.replace("sessionid=", "", 1)
+
         cl = Client()
         cl.delay_range = [2, 5]
         
-        print("Logge über Instagram Session-ID ein...")
-        cl.login_by_sessionid(self.session_id)
+        print("Logge über bereinigte Instagram Session-ID ein...")
+        cl.login_by_sessionid(clean_session)
         
         print("Lade Beitrag auf Instagram hoch...")
         media = cl.photo_upload(image_path, caption)
