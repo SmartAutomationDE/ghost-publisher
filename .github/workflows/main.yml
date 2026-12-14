@@ -1,37 +1,38 @@
-name: Ghost Publisher
+name: Ghost Publisher Bot
 
 on:
   schedule:
-    - cron: '0 6 * * *'
-  workflow_dispatch:
+    # Läuft alle 6 Stunden (06:00, 12:00, 18:00, 00:00 UTC)
+    - cron: '0 */6 * * *'
+  workflow_dispatch: # Ermöglicht den manuellen Start über den "Run workflow" Button
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v3
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v4
         with:
           python-version: '3.10'
 
-      - name: Debug Paths
-        run: |
-          echo "Current directory: $(pwd)"
-          ls -R
-
       - name: Install Dependencies
         run: |
-          if [ -f requirements.txt ]; then
-            pip install -r requirements.txt
+          # Sucht die requirements.txt überall im Repo und installiert sie
+          REQ_PATH=$(find . -name "requirements.txt" | head -n 1)
+          if [ -f "$REQ_PATH" ]; then
+            pip install -r "$REQ_PATH"
           else
-            echo "requirements.txt not found in root, searching..."
-            find . -name "requirements.txt" -exec pip install -r {} \;
+            echo "requirements.txt not found, trying basic install..."
+            pip install requests selenium playwright google-generativeai python-dotenv scapy
           fi
+          # Playwright Browser Installation
+          python -m playwright install chromium
 
-      - name: Run Bot
+      - name: Run Autonomous Revenue Bot
         env:
           INSTAGRAM_USERNAME: ${{ secrets.INSTAGRAM_USERNAME }}
           INSTAGRAM_PASSWORD: ${{ secrets.INSTAGRAM_PASSWORD }}
@@ -40,4 +41,14 @@ jobs:
           CONTENT_API_KEY: ${{ secrets.CONTENT_API_KEY }}
           PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
         run: |
+          # Findet den Bot, egal in welchem Unterordner er liegt, und startet ihn dort
+          BOT_PATH=$(find . -name "autonomous_revenue.py" | head -n 1)
+          if [ -z "$BOT_PATH" ]; then
+            echo "ERROR: autonomous_revenue.py not found!"
+            exit 1
+          fi
+          
+          DIR_PATH=$(dirname "$BOT_PATH")
+          echo "Bot found at: $BOT_PATH. Switching to $DIR_PATH"
+          cd "$DIR_PATH"
           python autonomous_revenue.py
