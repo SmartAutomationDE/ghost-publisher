@@ -1,6 +1,8 @@
-name: Ghost Publisher
+name: Ghost Publisher Bot
 on:
-  workflow_dispatch:
+  workflow_dispatch: # Manueller Start
+  schedule:
+    - cron: '0 */6 * * *' # Alle 6 Stunden
 
 jobs:
   run-bot:
@@ -15,14 +17,20 @@ jobs:
           python-version: '3.10'
 
       - name: Install dependencies
-        run: pip install -r requirements.txt || pip install requests selenium playwright google-generativeai python-dotenv scapy
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
 
       - name: Execute Bot
-        run: python3 autonomous_revenue.py
         env:
-          INSTAGRAM_USERNAME: ${{ secrets.INSTAGRAM_USERNAME }}
-          INSTAGRAM_PASSWORD: ${{ secrets.INSTAGRAM_PASSWORD }}
-          AMAZON_AFFILIATE_ID: ${{ secrets.AMAZON_AFFILIATE_ID }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CONTENT_API_KEY: ${{ secrets.CONTENT_API_KEY }}
           PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
+        run: |
+          # Suche die Datei im gesamten Verzeichnis und führe die erste gefundene aus
+          BOT_PATH=$(find . -name 'autonomous_revenue.py' | head -n 1)
+          if [ -z "$BOT_PATH" ]; then
+            echo "Error: autonomous_revenue.py not found!"
+            exit 1
+          fi
+          echo "Found bot at: $BOT_PATH"
+          python3 "$BOT_PATH"
