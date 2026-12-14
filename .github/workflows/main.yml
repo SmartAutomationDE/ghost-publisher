@@ -1,3 +1,4 @@
+```yaml
 name: Ghost Publisher Bot
 
 on:
@@ -12,16 +13,19 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v3
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v4
         with:
           python-version: '3.10'
 
-      - name: Debug File Structure
+      - name: Deep File Inspection
         run: |
-          echo "Listing all files in the repository to verify location..."
-          find . -maxdepth 3 -not -path '*/.*'
+          echo "--- FULL DIRECTORY LISTING ---"
+          ls -R
+          echo "-----------------------------"
           
       - name: Install Dependencies
         run: |
@@ -32,22 +36,17 @@ jobs:
         env:
           INSTAGRAM_USERNAME: ${{ secrets.INSTAGRAM_USERNAME }}
           INSTAGRAM_PASSWORD: ${{ secrets.INSTAGRAM_PASSWORD }}
-          AMAZON_AFFILIATE_ID: ${{ secrets.AMAZON_AFFILIATE_ID }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          CONTENT_API_KEY: ${{ secrets.CONTENT_API_KEY }}
-          PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
-        run: |
-          # Wir versuchen die Datei direkt zu starten. 
-          # Falls sie im Hauptverzeichnis liegt, funktioniert dies sofort.
-          if [ -f "autonomous_revenue.py" ]; then
-            python autonomous_revenue.py
-          else
-            echo "Searching for autonomous_revenue.py in subdirectories..."
-            BOT_PATH=$(find . -name "autonomous_revenue.py" | head -n 1)
-            if [ -z "$BOT_PATH" ]; then
-              echo "CRITICAL ERROR: autonomous_revenue.py not found anywhere in the repo!"
-              exit 1
-            fi
-            echo "Bot found at $BOT_PATH, executing..."
-            python "$BOT_PATH"
-          fi
+         AMAZON_AFFILIATE_ID: ${{ secrets.AMAZON_AFFILIATE_ID }}
+GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+CONTENT_API_KEY: ${{ secrets.CONTENT_API_KEY }}
+PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
+run: |
+# Final attempt to locate and run the bot
+FILE_PATH=$(find . -name "autonomous_revenue.py" | head -n 1)
+if [ -z "$FILE_PATH" ]; then
+echo "CRITICAL ERROR: autonomous_revenue.py not found in any directory!"
+ls -R
+exit 1
+fi
+echo "Found bot at $FILE_PATH. Starting execution..."
+python "$FILE_PATH"
