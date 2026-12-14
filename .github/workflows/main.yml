@@ -1,51 +1,39 @@
 name: Ghost Publisher Bot
-
 on:
-  schedule:
-    - cron: '0 */6 * * *'
   workflow_dispatch:
+  schedule:
+    - '0 6 * * *'
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout Repository
+      - name: Checkout code
         uses: actions/checkout@v3
-        with:
-          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v4
         with:
           python-version: '3.10'
 
-      - name: Deep File Inspection
+      - name: Install dependencies
         run: |
-          echo "--- FULL DIRECTORY LISTING ---"
-          ls -R
-          echo "-----------------------------"
-          
-      - name: Install Dependencies
-        run: |
-          pip install requests selenium playwright google-generativeai python-dotenv scapy
-          python -m playwright install chromium
+          pip install -r requirements.txt || pip install requests selenium playwright google-generativeai python-dotenv scapy
 
-      - name: Run Autonomous Revenue Bot
+      - name: Find and Execute Bot
+        run: |
+          echo "Searching for bot file..."
+          FILE_PATH=$(find . -name "autonomous_revenue.py" | head -n 1)
+          if [ -z "$FILE_PATH" ]; then
+            echo "CRITICAL ERROR: autonomous_revenue.py not found in any directory!"
+            exit 1
+          fi
+          echo "Found bot at: $FILE_PATH"
+          python3 "$FILE_PATH"
         env:
           INSTAGRAM_USERNAME: ${{ secrets.INSTAGRAM_USERNAME }}
           INSTAGRAM_PASSWORD: ${{ secrets.INSTAGRAM_PASSWORD }}
-         AMAZON_AFFILIATE_ID: ${{ secrets.AMAZON_AFFILIATE_ID }}
-GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-CONTENT_API_KEY: ${{ secrets.CONTENT_API_KEY }}
-PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
-run: |
-# Final attempt to locate and run the bot
-FILE_PATH=$(find . -name "autonomous_revenue.py" | head -n 1)
-if [ -z "$FILE_PATH" ]; then
-echo "CRITICAL ERROR: autonomous_revenue.py not found in any directory!"
-ls -R
-exit 1
-fi
-echo "Found bot at $FILE_PATH. Starting execution..."
-python "$FILE_PATH"
+          AMAZON_AFFILIATE_ID: ${{ secrets.AMAZON_AFFILIATE_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CONTENT_API_KEY: ${{ secrets.CONTENT_API_KEY }}
+          PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}
