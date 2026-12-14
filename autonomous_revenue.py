@@ -2,27 +2,31 @@
 # -*- coding: utf-8 -*-
 """
 Ghost Publisher - Autonomous Instagram Affiliate Bot
-Runs on GitHub Actions (Ubuntu). Dependencies: instagrapi, google-genai, requests, Pillow, huggingface-hub.
+Runs on GitHub Actions (Ubuntu).
+Dependencies: instagrapi, google-genai, requests, Pillow, huggingface-hub, curl_cffi.
 """
 
 import io
 import json
 import os
-import random
 import re
 import sys
-import time
 import urllib.parse
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional, List
 
 import requests
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter
 from google import genai
 from google.genai import types
 from huggingface_hub import InferenceClient
 from instagrapi import Client
 from instagrapi.types import StoryLink
+
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:
+    cffi_requests = None
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -37,7 +41,6 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 FLUX_MODEL = "black-forest-labs/FLUX.1-schnell"
 PIXABAY_URL = "https://pixabay.com/api/"
 
-# Chrome-like headers to avoid 403 on Pixabay / Amazon
 BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -46,27 +49,30 @@ BROWSER_HEADERS = {
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
-    "Sec-Fetch-Dest": "document",
-    "Sec-Fetch-Mode": "navigate",
-    "Sec-Fetch-Site": "none",
-    "Sec-Fetch-User": "?1",
-    "Upgrade-Insecure-Requests": "1",
-}
-
-# Ästhetische Pixabay-Suchbegriffe pro Nische (Fallback)
-NICHE_PIXABAY_QUERIES = {
-    "smart home": "smart home technology",
-    "technik-gadgets": "technology gadgets desk",
-    "gaming-zubehör": "gaming setup neon",
-    "gaming-zubehoer": "rgb desk setup",
 }
 
 
 # ---------------------------------------------------------------------------
-# Step 1: Product discovery via Gemini (UNVERÄNDERT)
+# Helper: Amazon request with browser TLS fingerprint
+# ---------------------------------------------------------------------------
+def amazon_get(url: str, params: Optional[dict] = None, timeout: int = 25):
+    if cffi_requests is not None:
+        try:
+            return cffi_requests.get(
+                url,
+                params=params,
+                impersonate="chrome",
+                timeout=timeout,
+            )
+        except Exception as e:
+            print(f"curl_cffi Fehler: {e}")
+    return requests.get(url, params=params, headers=BROWSER_HEADERS, timeout=timeout)
+
+
+# ---------------------------------------------------------------------------
+# Step 1: Product discovery via Gemini (unverändert)
 # ---------------------------------------------------------------------------
 def discover_product(client: genai.Client) -> dict:
-    """Ask Gemini to pick a random product from the three niches."""
     prompt = (
         "You are an affiliate marketer. Pick ONE random, specific, currently sellable "
         "product from these niches: Smart Home, Technik-Gadgets, Gaming-Zubehör. "
@@ -87,20 +93,17 @@ def discover_product(client: genai.Client) -> dict:
     text = response.text.strip()
     text = re.sub(r"^```(?:json)?\s*", "", text)
     text = re.sub(r"\s*```$", "", text)
-    data = json.loads(text)
-    return data
+    return json.loads(text)
 
 
 # ---------------------------------------------------------------------------
-# Step 2: Amazon ASIN + image analysis (UNVERÄNDERT)
+# Step 2: Amazon ASIN + image analysis
 # ---------------------------------------------------------------------------
 def find_amazon_asin(search_query: str) -> Optional[str]:
-    """Scrape amazon.de search results for the first ASIN. Returns None on failure."""
     try:
-        url = "https://www.amazon.de/s"
-        params = {"k": search_query}
-        resp = requests.get(url, params=params, headers=BROWSER_HEADERS, timeout=20)
+        resp = amazon_get("https://www.amazon.de/s", params={"k": search_query})
         if resp.status_code != 200:
+            print(f"Amazon Suche HTTP {resp.status_code}")
             return None
         asins = re.findall(r"/dp/([A-Z0-9]{10})", resp.text)
         if asins:
@@ -109,15 +112,14 @@ def find_amazon_asin(search_query: str) -> Optional[str]:
         if asins:
             return asins[0]
         return None
-    except Exception:
+    except Exception as e:
+        print(f"Amazon ASIN Fehler: {e}")
         return None
 
 
 def get_amazon_product_image(asin: str) -> Optional[bytes]:
-    """Fetch the main product image from the Amazon product page."""
     try:
-        url = f"https://www.amazon.de/dp/{asin}"
-        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=20)
+        resp = amazon_get(f"https://www.amazon.de/dp/{asin}")
         if resp.status_code != 200:
             return None
         patterns = [
@@ -130,15 +132,15 @@ def get_amazon_product_image(asin: str) -> Optional[bytes]:
             if m:
                 img_url = m.group(1).replace("\\/", "/")
                 img_resp = requests.get(img_url, headers=BROWSER_HEADERS, timeout=20)
-                if img_resp.status_code == 200:
+                if img_resp.status_code == 200 and len(img_resp.content) > 5000:
                     return img_resp.content
         return None
-    except Exception:
+    except Exception as e:
+        print(f"Amazon Bild Fehler: {e}")
         return None
 
 
 def describe_product_image(client: genai.Client, image_bytes: bytes) -> str:
-    """Use Gemini Vision to describe the product appearance in English."""
     try:
         image_part = types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")
         response = client.models.generate_content(
@@ -146,46 +148,50 @@ def describe_product_image(client: genai.Client, image_bytes: bytes) -> str:
             contents=[
                 image_part,
                 (
-                    "Describe this product's appearance in extreme detail for an image "
-                    "generation prompt. Focus on: shape, color, materials, surface finish, "
-                    "size proportions, distinctive features, and any visible branding. "
+                    "Describe this exact product's physical appearance in extreme detail "
+                    "for an image generation prompt. Focus on: exact shape, color, materials, "
+                    "surface finish, ports/buttons, size proportions, distinctive features. "
+                    "Describe ONLY the product itself, ignore the background. "
                     "Write in English, 2-3 sentences, no marketing fluff."
                 ),
             ],
         )
         return response.text.strip()
-    except Exception:
+    except Exception as e:
+        print(f"Gemini Vision Fehler: {e}")
         return ""
 
 
 # ---------------------------------------------------------------------------
-# Step 3: Image generation (HuggingFace SDK -> Pixabay fallback)
+# Step 3a: Gemini schreibt den FLUX-Prompt
 # ---------------------------------------------------------------------------
 def build_flux_prompt_gemini(
     client: genai.Client,
     product_name: str,
+    search_query: str,
     niche: str,
     vision_description: str,
 ) -> str:
-    """Lass Gemini einen extrem detaillierten englischen FLUX.1-Prompt schreiben."""
     desc_block = (
         f"Verified visual description of the actual product: {vision_description}"
         if vision_description.strip()
-        else "No reference image available; infer a realistic look from the product name."
+        else f"Product type: {search_query}"
     )
     instruction = (
-        "You are an expert prompt engineer for the FLUX.1 image model. "
-        "Write ONE single English image-generation prompt (max 90 words) for a photorealistic "
-        "commercial product photo. Requirements:\n"
-        f"- Product: {product_name}\n"
+        "You are an expert prompt engineer for FLUX.1. Write ONE single English "
+        "image-generation prompt (max 85 words) for a photorealistic commercial product photo.\n"
+        f"- Exact product: {product_name} ({search_query})\n"
         f"- Niche: {niche}\n"
         f"- {desc_block}\n"
-        "- Scene: the product placed centrally on a dark modern gaming desk or smart-home desk, "
-        "matte black surface, subtle RGB accent lighting in the background, shallow depth of field, "
-        "bokeh, dark moody atmosphere.\n"
-        "- Lighting: soft studio key light, gentle rim light, realistic reflections.\n"
-        "- Camera: 50mm lens, f/2.8, sharp focus on the product, 1:1 square composition.\n"
-        "- Strictly NO text, NO logos, NO watermarks, NO people, NO hands, NO extra products.\n"
+        "Scene requirements:\n"
+        "- Show ONLY this single product as the clear main subject, centered on a dark matte "
+        "gaming desk or modern smart-home desk.\n"
+        "- Subtle RGB accent lighting (cyan/purple/magenta) blurred in the background, "
+        "shallow depth of field, bokeh, moody dark atmosphere.\n"
+        "- Soft studio key light, gentle rim light, realistic reflections.\n"
+        "- 50mm lens, f/2.8, sharp focus on the product, 1:1 square composition.\n"
+        "- Strictly NO text, NO letters, NO logos, NO watermarks, NO people, NO hands, "
+        "NO notebooks, NO pens, NO coffee cups, NO unrelated objects.\n"
         "Return ONLY the prompt text, no quotes, no explanation."
     )
     try:
@@ -193,7 +199,7 @@ def build_flux_prompt_gemini(
             model=GEMINI_MODEL,
             contents=instruction,
             config=types.GenerateContentConfig(
-                temperature=0.8,
+                temperature=0.75,
                 max_output_tokens=300,
             ),
         )
@@ -203,18 +209,20 @@ def build_flux_prompt_gemini(
     except Exception as e:
         print(f"Gemini Prompt-Fehler: {e}")
 
-    # Fallback-Prompt, falls Gemini nicht antwortet
-    desc = vision_description.strip() or product_name
+    desc = vision_description.strip() or f"{product_name} ({search_query})"
     return (
-        f"Photorealistic commercial product photo of {desc}, placed centrally on a dark matte "
-        f"gaming desk, subtle RGB accent lighting in the blurred background, shallow depth of field, "
-        f"soft studio key light, gentle rim light, 50mm lens, f/2.8, sharp focus on the product, "
-        f"1:1 square composition, no text, no logos, no watermarks, no people, no hands."
+        f"Photorealistic commercial product photo showing only {desc} as the central subject, "
+        f"placed on a dark matte gaming desk, subtle RGB accent lighting blurred in the dark "
+        f"background, shallow depth of field, bokeh, soft studio key light, gentle rim light, "
+        f"50mm lens, f/2.8, sharp focus, 1:1 square, no text, no logos, no people, no hands, "
+        f"no notebooks, no pens, no coffee cups."
     )
 
 
+# ---------------------------------------------------------------------------
+# Step 3b: HuggingFace FLUX + freier FLUX-Backup
+# ---------------------------------------------------------------------------
 def generate_image_hf(prompt: str) -> Optional[Image.Image]:
-    """Nutze das offizielle huggingface_hub SDK mit FLUX.1-schnell."""
     if not HUGGINGFACE_API_KEY:
         print("HF Fehler: HUGGINGFACE_API_KEY ist nicht gesetzt.")
         return None
@@ -225,6 +233,7 @@ def generate_image_hf(prompt: str) -> Optional[Image.Image]:
         )
         image = client.text_to_image(prompt, model=FLUX_MODEL)
         if isinstance(image, Image.Image):
+            print("HuggingFace FLUX erfolgreich.")
             return image
         print(f"HF Fehler: Unerwarteter Rückgabetyp {type(image)}")
         return None
@@ -233,15 +242,159 @@ def generate_image_hf(prompt: str) -> Optional[Image.Image]:
         return None
 
 
-def search_pixabay_image(niche: str) -> Optional[bytes]:
-    """Ästhetischer Pixabay-Fallback nach Nische (keine weißen Stockfotos)."""
+def generate_image_pollinations_flux(prompt: str) -> Optional[Image.Image]:
+    """
+    Kostenloser FLUX-Backup ohne API-Key, falls HF-Token keine Inference-Credits hat.
+    Liefert ein echtes KI-generiertes Produktbild statt eines fremden Stockfotos.
+    """
+    encoded = urllib.parse.quote(prompt[:1500], safe="")
+    url = (
+        f"https://image.pollinations.ai/prompt/{encoded}"
+        f"?width=1080&height=1080&model=flux&nologo=true&enhance=false&seed={os.getpid()}"
+    )
+    try:
+        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=90)
+        if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image"):
+            img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+            print("Pollinations FLUX Backup erfolgreich.")
+            return img
+        print(f"Pollinations FLUX Fehler: HTTP {resp.status_code}")
+        return None
+    except Exception as e:
+        print(f"Pollinations FLUX Fehler: {e}")
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Step 3c: Echtes Amazon-Produktbild auf dunklen RGB-Desk komponieren
+# ---------------------------------------------------------------------------
+def _remove_white_background_floodfill(img: Image.Image) -> Image.Image:
+    """Entfernt weißen Hintergrund per Floodfill von den Rändern (schont weiße Produktteile)."""
+    rgba = img.convert("RGBA")
+    w, h = rgba.size
+    pixels = rgba.load()
+
+    # Floodfill-ähnliche BFS von allen 4 Rändern für helle Pixel
+    from collections import deque
+    visited = [[False] * w for _ in range(h)]
+    q = deque()
+
+    def is_bg(r, g, b):
+        return r > 238 and g > 238 and b > 238
+
+    for x in range(w):
+        for y in (0, h - 1):
+            r, g, b, a = pixels[x, y]
+            if is_bg(r, g, b) and not visited[y][x]:
+                visited[y][x] = True
+                q.append((x, y))
+    for y in range(h):
+        for x in (0, w - 1):
+            r, g, b, a = pixels[x, y]
+            if is_bg(r, g, b) and not visited[y][x]:
+                visited[y][x] = True
+                q.append((x, y))
+
+    while q:
+        x, y = q.popleft()
+        r, g, b, a = pixels[x, y]
+        pixels[x, y] = (r, g, b, 0)
+        for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+            if 0 <= nx < w and 0 <= ny < h and not visited[ny][nx]:
+                nr, ng, nb, na = pixels[nx, ny]
+                if is_bg(nr, ng, nb):
+                    visited[ny][nx] = True
+                    q.append((nx, ny))
+
+    return rgba
+
+
+def _make_dark_rgb_background(size: int = 1080) -> Image.Image:
+    """Erzeugt einen dunklen Gaming-Desk-Hintergrund mit subtilem RGB-Glow."""
+    bg = Image.new("RGB", (size, size), (10, 12, 18))
+    draw = ImageDraw.Draw(bg)
+
+    # Vertikaler dunkler Verlauf
+    for y in range(size):
+        t = y / size
+        r = int(10 + 10 * t)
+        g = int(12 + 12 * t)
+        b = int(18 + 22 * t)
+        draw.line([(0, y), (size, y)], fill=(r, g, b))
+
+    # RGB-Glow-Ebenen
+    glow = Image.new("RGB", (size, size), (0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    gdraw.ellipse((-250, -250, 450, 450), fill=(0, 140, 255))
+    gdraw.ellipse((650, 550, 1350, 1250), fill=(170, 0, 255))
+    gdraw.ellipse((350, -300, 950, 300), fill=(0, 255, 190))
+    glow = glow.filter(ImageFilter.GaussianBlur(180))
+
+    bg = Image.blend(bg, glow, alpha=0.28)
+    return bg
+
+
+def composite_real_product_on_dark_desk(product_image_bytes: bytes) -> Optional[Image.Image]:
+    """
+    Platziert das ECHTE Amazon-Produktfoto freigestellt auf einem dunklen RGB-Desk.
+    Garantiert, dass Bild und Caption 100% zusammenpassen.
+    """
+    try:
+        prod = Image.open(io.BytesIO(product_image_bytes)).convert("RGB")
+        w, h = prod.size
+        # Auf sinnvolle Größe bringen
+        max_dim = 720
+        scale = min(max_dim / w, max_dim / h)
+        if scale < 1:
+            prod = prod.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+
+        prod_rgba = _remove_white_background_floodfill(prod)
+
+        canvas = _make_dark_rgb_background(1080).convert("RGBA")
+
+        # Schatten
+        shadow = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
+        pw, ph = prod_rgba.size
+        px = (1080 - pw) // 2
+        py = (1080 - ph) // 2 + 20
+        sdraw = ImageDraw.Draw(shadow)
+        sdraw.rounded_rectangle(
+            (px + 20, py + 30, px + pw - 20, py + ph + 20),
+            radius=40,
+            fill=(0, 0, 0, 180),
+        )
+        shadow = shadow.filter(ImageFilter.GaussianBlur(35))
+        canvas = Image.alpha_composite(canvas, shadow)
+
+        # Produkt zentrieren
+        canvas.alpha_composite(prod_rgba, (px, (1080 - ph) // 2))
+
+        # Leichte Vignette
+        vignette = Image.new("L", (1080, 1080), 0)
+        vdraw = ImageDraw.Draw(vignette)
+        vdraw.ellipse((-150, -150, 1230, 1230), fill=255)
+        vignette = vignette.filter(ImageFilter.GaussianBlur(120))
+        dark = Image.new("RGBA", (1080, 1080), (0, 0, 0, 90))
+        canvas = Image.composite(canvas, Image.alpha_composite(canvas, dark), vignette)
+
+        print("Echtes Amazon-Produktbild auf dunklen RGB-Desk komponiert.")
+        return canvas.convert("RGB")
+    except Exception as e:
+        print(f"Composite Fehler: {e}")
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Step 3d: Strenger Pixabay-Fallback (nur passende Produktbilder, sonst Abbruch)
+# ---------------------------------------------------------------------------
+def search_pixabay_product_strict(search_query: str) -> Optional[bytes]:
     if not PIXABAY_API_KEY:
         print("Pixabay Fehler: PIXABAY_API_KEY ist nicht gesetzt.")
         return None
 
-    key = (niche or "").strip().lower()
-    query = NICHE_PIXABAY_QUERIES.get(key, "gaming setup neon")
-    print(f"Pixabay Fallback-Suche: '{query}'")
+    query = search_query.strip()
+    if len(query.split()) < 2:
+        query = f"{query} device"
 
     params = {
         "key": PIXABAY_API_KEY,
@@ -249,31 +402,43 @@ def search_pixabay_image(niche: str) -> Optional[bytes]:
         "image_type": "photo",
         "per_page": 10,
         "safesearch": "true",
-        "orientation": "horizontal",
     }
     try:
         resp = requests.get(
             PIXABAY_URL, params=params, headers=BROWSER_HEADERS, timeout=20
         )
         if resp.status_code != 200:
-            print(f"Pixabay Fehler: HTTP {resp.status_code}")
+            print(f"Pixabay HTTP {resp.status_code}")
             return None
-        data = resp.json()
-        hits = data.get("hits", [])
+        hits = resp.json().get("hits", [])
         if not hits:
             return None
-        # Bevorzuge dunkle / ästhetische Treffer
-        hits.sort(key=lambda h: h.get("likes", 0), reverse=True)
+
+        query_words = [w.lower() for w in re.findall(r"[a-zA-Z0-9]+", search_query) if len(w) > 2]
+
         for hit in hits:
             tags = (hit.get("tags") or "").lower()
-            if any(bad in tags for bad in ["white background", "isolated", "car", "vehicle"]):
+            # Generische Büro-/Schreibtisch-Motive strikt ablehnen
+            if any(
+                bad in tags
+                for bad in [
+                    "notebook", "pen", "pencil", "coffee", "cup", "stationery",
+                    "paper", "office desk", "white background", "isolated",
+                    "car", "vehicle", "electric vehicle", "charging station",
+                ]
+            ):
                 continue
+            # Mindestens ein Suchwort muss in den Tags vorkommen
+            if query_words and not any(qw in tags for qw in query_words):
+                continue
+
             img_url = hit.get("largeImageURL") or hit.get("webformatURL")
             if not img_url:
                 continue
             img_resp = requests.get(img_url, headers=BROWSER_HEADERS, timeout=20)
             if img_resp.status_code == 200:
                 return img_resp.content
+        print("Pixabay: Kein passendes Produktbild gefunden (Müll vermieden).")
         return None
     except Exception as e:
         print(f"Pixabay Fehler: {e}")
@@ -281,10 +446,9 @@ def search_pixabay_image(niche: str) -> Optional[bytes]:
 
 
 # ---------------------------------------------------------------------------
-# Step 4: Instagram upload (UNVERÄNDERT)
+# Step 4: Instagram upload (unverändert)
 # ---------------------------------------------------------------------------
 def build_caption(product_name: str, features: list) -> str:
-    """Build a German caption under 320 chars with emojis, CTA, hashtags."""
     feature_line = " | ".join(features[:2]) if features else ""
     base = (
         f"🔥 {product_name}\n"
@@ -303,18 +467,12 @@ def build_caption(product_name: str, features: list) -> str:
     return base[:320]
 
 
-def upload_to_instagram(
-    image_path: str,
-    caption: str,
-    amazon_link: str,
-) -> bool:
-    """Login via sessionid and post feed + story with link sticker."""
+def upload_to_instagram(image_path: str, caption: str, amazon_link: str) -> bool:
     if not INSTAGRAM_SESSION_ID:
         print("ERROR: INSTAGRAM_SESSION_ID not set", file=sys.stderr)
         return False
 
     session_id = urllib.parse.unquote(INSTAGRAM_SESSION_ID.strip())
-
     cl = Client()
     try:
         cl.login_by_sessionid(session_id)
@@ -330,10 +488,7 @@ def upload_to_instagram(
         return False
 
     try:
-        cl.photo_upload_to_story(
-            image_path,
-            links=[StoryLink(webUri=amazon_link)],
-        )
+        cl.photo_upload_to_story(image_path, links=[StoryLink(webUri=amazon_link)])
         print("Story uploaded with link sticker.")
     except Exception as e:
         print(f"ERROR: Story upload failed: {e}", file=sys.stderr)
@@ -346,21 +501,20 @@ def upload_to_instagram(
 # Main
 # ---------------------------------------------------------------------------
 def main() -> int:
-    missing = []
-    for name, val in [
-        ("GEMINI_API_KEY", GEMINI_API_KEY),
-        ("INSTAGRAM_SESSION_ID", INSTAGRAM_SESSION_ID),
-        ("AMAZON_AFFILIATE_ID", AMAZON_AFFILIATE_ID),
-    ]:
-        if not val:
-            missing.append(name)
+    missing = [
+        n for n, v in [
+            ("GEMINI_API_KEY", GEMINI_API_KEY),
+            ("INSTAGRAM_SESSION_ID", INSTAGRAM_SESSION_ID),
+            ("AMAZON_AFFILIATE_ID", AMAZON_AFFILIATE_ID),
+        ] if not v
+    ]
     if missing:
         print(f"ERROR: Missing required env vars: {', '.join(missing)}", file=sys.stderr)
         return 1
 
     client = genai.Client(api_key=GEMINI_API_KEY)
 
-    # --- Step 1: Discover product ---
+    # --- Step 1: Produkt finden ---
     try:
         product = discover_product(client)
     except Exception as e:
@@ -373,7 +527,7 @@ def main() -> int:
     features = product.get("key_features", [])
     print(f"Product: {product_name} | Niche: {niche} | Query: {search_query}")
 
-    # --- Step 2: Amazon ASIN + image analysis ---
+    # --- Step 2: Amazon ASIN + echtes Produktbild ---
     asin = find_amazon_asin(search_query)
     if asin:
         amazon_link = f"https://www.amazon.de/dp/{asin}?tag={AMAZON_AFFILIATE_ID}"
@@ -388,34 +542,48 @@ def main() -> int:
     description = ""
     if product_image_bytes:
         description = describe_product_image(client, product_image_bytes)
-        print(f"Vision description: {description[:120]}...")
+        print(f"Vision description: {description[:160]}...")
 
-    # --- Step 3: Image generation ---
-    flux_prompt = build_flux_prompt_gemini(client, product_name, niche, description)
-    print(f"FLUX Prompt: {flux_prompt[:200]}...")
+    # --- Step 3: Bildgenerierung ---
+    flux_prompt = build_flux_prompt_gemini(
+        client, product_name, search_query, niche, description
+    )
+    print(f"FLUX Prompt: {flux_prompt[:220]}...")
 
-    image_bytes: Optional[bytes] = None
-    hf_image = generate_image_hf(flux_prompt)
-    if hf_image is not None:
-        buf = io.BytesIO()
-        hf_image.convert("RGB").save(buf, format="JPEG", quality=92)
-        image_bytes = buf.getvalue()
-        print("HuggingFace FLUX image generated.")
-    else:
-        print("HuggingFace failed; trying Pixabay fallback...")
-        image_bytes = search_pixabay_image(niche)
+    final_image: Optional[Image.Image] = None
 
-    if image_bytes is None:
+    # Priorität 1: Offizielles HuggingFace SDK
+    final_image = generate_image_hf(flux_prompt)
+
+    # Priorität 2: Freier FLUX-Backup (echtes KI-Produktbild, kein Stockfoto)
+    if final_image is None:
+        print("HuggingFace fehlgeschlagen -> versuche Pollinations FLUX Backup...")
+        final_image = generate_image_pollinations_flux(flux_prompt)
+
+    # Priorität 3: Echtes Amazon-Produktfoto auf dunklen RGB-Desk komponieren
+    if final_image is None and product_image_bytes is not None:
+        print("KI-Bildgenerierung fehlgeschlagen -> komponiere echtes Amazon-Produktfoto...")
+        final_image = composite_real_product_on_dark_desk(product_image_bytes)
+
+    # Priorität 4: Strenger Pixabay-Fallback (nur wenn Suchbegriff wirklich passt)
+    if final_image is None:
+        print("Versuche strengen Pixabay-Fallback mit konkretem Produktbegriff...")
+        pix_bytes = search_pixabay_product_strict(search_query)
+        if pix_bytes is not None:
+            final_image = Image.open(io.BytesIO(pix_bytes)).convert("RGB")
+
+    if final_image is None:
         print(
-            "ERROR: No suitable image could be generated or found. Aborting to avoid bad post.",
+            "ERROR: Kein passendes Produktbild erzeugbar/gefunden. "
+            "Abbruch, damit kein unpassendes Bild gepostet wird.",
             file=sys.stderr,
         )
         return 1
 
-    # Save image as JPEG (1080x1080 center crop)
+    # --- Bild auf 1080x1080 zuschneiden und speichern ---
     image_path = Path("ghost_publisher_post.jpg")
     try:
-        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        img = final_image.convert("RGB")
         w, h = img.size
         side = min(w, h)
         left = (w - side) // 2
@@ -429,7 +597,7 @@ def main() -> int:
         print(f"ERROR: Image processing failed: {e}", file=sys.stderr)
         return 1
 
-    # --- Step 4: Instagram upload ---
+    # --- Step 4: Instagram Upload ---
     caption = build_caption(product_name, features)
     print(f"Caption ({len(caption)} chars): {caption}")
 
