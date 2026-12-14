@@ -29,6 +29,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           AMAZON_AFFILIATE_ID: ${{ secrets.AMAZON_AFFILIATE_ID }}
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          HUGGINGFACE_API_KEY: ${{ secrets.HUGGINGFACE_API_KEY }}
         run: |
           BOT_PATH=$(find . -name 'autonomous_revenue.py' | head -n 1)
           if [ -z "$BOT_PATH" ]; then
