@@ -50,7 +50,7 @@ class GhostPublisher:
             "Antworte AUSSCHLIESSLICH im folgenden JSON-Format ohne Markdown-Codeblöcke:\n"
             '{"produktname": "Name des Produkts", '
             '"suchbegriff_amazon": "kurzer suchbegriff", '
-            '"bild_suchbegriff": "gaming setup neon", '
+            '"subreddit": "battlestations oder MechanicalKeyboards oder smarthome oder DeskSetup", '
             '"caption": "Packender Instagram-Post auf Deutsch im lockeren Gamer/Tech-Stil mit passenden Emojis und Frage an die Community, OHNE Hashtags und OHNE Links im Text, max. 320 Zeichen"}'
         )
 
@@ -98,42 +98,39 @@ class GhostPublisher:
         )
         return data, full_caption, amazon_link
 
-    def get_real_photo(self, search_query, product_name):
-        """Lädt ein echtes Foto von Wikimedia Commons herunter"""
+    def get_real_photo(self, subreddit_choice, product_name):
+        """Lädt echte hochauflösende Setup-Fotos aus Tech/Gaming-Communities (ohne API-Key)"""
         image_path = "post_image.jpg"
-        headers = {"User-Agent": "GhostPublisherBot/1.0 (https://github.com)"}
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        }
         
-        def search_wikimedia(term):
-            q = urllib.parse.quote(term)
+        # Sauberen Subreddit-Namen wählen
+        allowed_subs = ["battlestations", "DeskSetup", "MechanicalKeyboards", "smarthome", "setups"]
+        sub = subreddit_choice.strip().replace("r/", "").split()[0]
+        if sub not in allowed_subs:
+            sub = random.choice(allowed_subs)
+
+        try:
             api_url = "".join([
-                "https://", "commons.", "wikimedia.org",
-                "/w/api.php?action=query&generator=search&gsrsearch=filetype:bitmap+",
-                q,
-                "&gsrnamespace=6&gsrlimit=20&prop=imageinfo&iiprop=url|size&iiurlwidth=1080&format=json"
+                "https://", "www.", "reddit.com",
+                "/r/", sub, "/hot.json?limit=35"
             ])
+            print(f"Suche echtes Setup-Foto in r/{sub}...")
             req = urllib.request.Request(api_url, headers=headers)
             with urllib.request.urlopen(req, timeout=15) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
-            pages = res.get("query", {}).get("pages", {})
+
+            posts = res.get("data", {}).get("children", [])
             valid_urls = []
-            for p in pages.values():
-                info = p.get("imageinfo", [{}])[0]
-                if info.get("width", 0) >= 600 and info.get("height", 0) >= 400:
-                    thumb = info.get("thumburl") or info.get("url")
-                    if thumb and thumb.lower().endswith((".jpg", ".jpeg", ".png")):
-                        valid_urls.append(thumb)
-            return valid_urls
+            for post in posts:
+                p_data = post.get("data", {})
+                url = p_data.get("url", "")
+                if not p_data.get("over_18") and url.lower().endswith((".jpg", ".jpeg", ".png")):
+                    valid_urls.append(url)
 
-        try:
-            print(f"Suche echtes Foto für: {search_query}...")
-            urls = search_wikimedia(search_query)
-            if not urls:
-                urls = search_wikimedia("gaming setup")
-            if not urls:
-                urls = search_wikimedia("computer keyboard")
-
-            if urls:
-                photo_url = random.choice(urls)
+            if valid_urls:
+                photo_url = random.choice(valid_urls)
                 print(f"Lade Foto herunter: {photo_url}")
                 img_req = urllib.request.Request(photo_url, headers=headers)
                 with urllib.request.urlopen(img_req, timeout=20) as img_resp, open(image_path, "wb") as f:
@@ -147,10 +144,10 @@ class GhostPublisher:
                 img = img.crop((left, top, left + min_dim, top + min_dim))
                 img = img.resize((1080, 1080), Image.Resampling.LANCZOS)
                 img.save(image_path, quality=95)
-                print("Echtes Foto erfolgreich vorbereitet!")
+                print("Echtes High-End Setup-Foto erfolgreich vorbereitet!")
                 return image_path
         except Exception as e:
-            print(f"Bildsuche Fehler ({e}), nutze Backup-Grafik...")
+            print(f"Community-Foto Hinweis ({e}), nutze Backup-Grafik...")
 
         # Notfall-Backup
         img = Image.new('RGB', (1080, 1080), color=(15, 18, 28))
@@ -199,7 +196,7 @@ class GhostPublisher:
         data, caption, amazon_link = self.generate_post_data()
         print(f"Produkt: {data['produktname']} | Link: {amazon_link}")
         
-        image_path = self.get_real_photo(data['bild_suchbegriff'], data['produktname'])
+        image_path = self.get_real_photo(data.get('subreddit', 'battlestations'), data['produktname'])
         self.post_to_instagram(image_path, caption, amazon_link)
 
 if __name__ == '__main__':
