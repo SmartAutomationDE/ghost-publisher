@@ -1,11 +1,9 @@
 import os
-import io
 import json
 import random
 from datetime import datetime
 from PIL import Image, ImageDraw, ImageFont
 from google import genai
-from google.genai import types
 from instagrapi import Client
 
 def load_config():
@@ -33,8 +31,7 @@ class GhostPublisher:
         self.current_niche = random.choice(self.niches)
         
         self.gemini_key = os.environ.get("GEMINI_API_KEY")
-        self.ig_user = os.environ.get("INSTAGRAM_USERNAME")
-        self.ig_pass = os.environ.get("INSTAGRAM_PASSWORD")
+        self.session_id = os.environ.get("INSTAGRAM_SESSION_ID")
         self.amazon_id = os.environ.get("AMAZON_AFFILIATE_ID", "dein-tag-21")
 
     def generate_post_data(self):
@@ -50,7 +47,6 @@ class GhostPublisher:
             "Antworte AUSSCHLIESSLICH im folgenden JSON-Format ohne Markdown-Codeblöcke:\n"
             '{"produktname": "Name des Produkts", '
             '"suchbegriff_amazon": "suchbegriff+mit+plus", '
-            '"bild_prompt_englisch": "Photorealistic close-up product photo of [product] on a modern dark gaming desk with subtle RGB ambient lighting, 8k, studio lighting, no text", '
             '"caption": "Packender Instagram-Post auf Deutsch im lockeren Gamer/Tech-Stil mit passenden Emojis und Call-to-Action, max. 400 Zeichen"}'
         )
 
@@ -99,57 +95,37 @@ class GhostPublisher:
         )
         return data, full_caption
 
-    def generate_ai_image(self, image_prompt, product_name):
-        """Erstellt mit deinem Gemini/Imagen API-Key ein echtes KI-Produktbild"""
+    def create_post_image(self, product_name):
+        """Erstellt eine saubere 1080x1080 Gaming/Tech-Produkt-Grafik"""
         image_path = "post_image.jpg"
-        client = genai.Client(api_key=self.gemini_key)
-        
-        imagen_models = [
-            "imagen-3.0-generate-002",
-            "imagen-4.0-generate-001"
-        ]
-        
-        for img_model in imagen_models:
-            try:
-                print(f"Generiere KI-Bild mit {img_model}...")
-                result = client.models.generate_images(
-                    model=img_model,
-                    prompt=image_prompt,
-                    config=types.GenerateImagesConfig(
-                        number_of_images=1,
-                        output_mime_type="image/jpeg",
-                        aspect_ratio="1:1"
-                    )
-                )
-                for generated_image in result.generated_images:
-                    img = Image.open(io.BytesIO(generated_image.image.image_bytes))
-                    img.save(image_path, quality=95)
-                    print("KI-Bild erfolgreich generiert!")
-                    return image_path
-            except Exception as e:
-                print(f"Bild-Modell {img_model} nicht verfügbar ({e})...")
-
-        # Backup-Grafik, falls Imagen im kostenlosen Tarif gerade limitiert ist
-        print("Erstelle Backup-Grafik mit Produktname...")
         img = Image.new('RGB', (1080, 1080), color=(15, 18, 28))
         draw = ImageDraw.Draw(img)
+        
+        # Moderner Neon-Rahmen & Akzente
         draw.rectangle([(40, 40), (1040, 1040)], outline=(0, 220, 130), width=6)
-        font_title = ImageFont.load_default(size=46)
-        font_sub = ImageFont.load_default(size=30)
-        draw.text((90, 420), "GAMING & TECH SETUP FIND", fill=(0, 220, 130), font=font_sub)
-        draw.text((90, 490), product_name[:34], fill=(255, 255, 255), font=font_title)
+        draw.rectangle([(40, 40), (1040, 140)], fill=(25, 30, 45))
+        
+        font_header = ImageFont.load_default(size=28)
+        font_title = ImageFont.load_default(size=48)
+        font_sub = ImageFont.load_default(size=32)
+        
+        draw.text((80, 75), "GAMING & TECH SETUP FIND", fill=(0, 220, 130), font=font_header)
+        draw.text((80, 430), "SETUP-UPGRADE DES TAGES:", fill=(160, 175, 200), font=font_sub)
+        draw.text((80, 500), product_name[:32], fill=(255, 255, 255), font=font_title)
+        draw.text((80, 920), "Link zum Produkt in der Beschreibung", fill=(0, 220, 130), font=font_sub)
+        
         img.save(image_path, quality=95)
         return image_path
 
     def post_to_instagram(self, image_path, caption):
-        if not self.ig_user or not self.ig_pass:
-            raise ValueError("INSTAGRAM_USERNAME oder INSTAGRAM_PASSWORD fehlen in den Secrets!")
+        if not self.session_id:
+            raise ValueError("INSTAGRAM_SESSION_ID fehlt in den GitHub Secrets!")
 
         cl = Client()
         cl.delay_range = [2, 5]
         
-        print(f"Logge ein als {self.ig_user}...")
-        cl.login(self.ig_user, self.ig_pass)
+        print("Logge über Instagram Session-ID ein...")
+        cl.login_by_sessionid(self.session_id)
         
         print("Lade Beitrag auf Instagram hoch...")
         media = cl.photo_upload(image_path, caption)
@@ -166,7 +142,7 @@ class GhostPublisher:
         data, caption = self.generate_post_data()
         print(f"Gewähltes Produkt: {data['produktname']}")
         
-        image_path = self.generate_ai_image(data['bild_prompt_englisch'], data['produktname'])
+        image_path = self.create_post_image(data['produktname'])
         self.post_to_instagram(image_path, caption)
 
 if __name__ == '__main__':
