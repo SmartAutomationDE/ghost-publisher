@@ -6,7 +6,6 @@ from datetime import datetime
 from google import genai
 from instagrapi import Client
 
-# Konfiguration laden
 def load_config():
     try:
         with open('config.json', 'r', encoding='utf-8') as f:
@@ -31,14 +30,12 @@ class GhostPublisher:
         ])
         self.current_niche = random.choice(self.niches)
         
-        # Secrets aus GitHub laden
         self.gemini_key = os.environ.get("GEMINI_API_KEY")
         self.ig_user = os.environ.get("INSTAGRAM_USERNAME")
         self.ig_pass = os.environ.get("INSTAGRAM_PASSWORD")
         self.amazon_id = os.environ.get("AMAZON_AFFILIATE_ID", "dein-tag-21")
 
     def generate_post_data(self):
-        """Fragt Gemini nach einem neuen Gaming/Tech/Smart-Home-Produkt und schreibt den Post"""
         if not self.gemini_key:
             raise ValueError("GEMINI_API_KEY fehlt in den GitHub Secrets!")
 
@@ -55,17 +52,43 @@ class GhostPublisher:
             '"caption": "Packender Instagram-Post auf Deutsch im lockeren Gamer/Tech-Stil mit passenden Emojis und Call-to-Action, max. 400 Zeichen"}'
         )
 
-        response = client.models.generate_content(
-            model='gemini-3.5-flash-lite',
-            contents=prompt
-        )
+        # Probiert automatisch die aktuellsten laufenden Modelle durch
+        models_to_try = [
+            "gemini-3.5-flash-lite",
+            "gemini-3.6-flash",
+            "gemini-4-hydrogen"
+        ]
+        
+        response = None
+        last_error = None
+        for model_name in models_to_try:
+            try:
+                print(f"Frage Modell {model_name} an...")
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt
+                )
+                if response and response.text:
+                    print(f"Erfolg mit Modell: {model_name}")
+                    break
+            except Exception as e:
+                print(f"Modell {model_name} nicht verfügbar ({e}), wechsle zum nächsten...")
+                last_error = e
+
+        if not response or not response.text:
+            raise RuntimeError(f"Keines der Gemini-Modelle konnte antworten. Letzter Fehler: {last_error}")
         
         raw_text = response.text.strip().replace("```json", "").replace("```", "").strip()
         data = json.loads(raw_text)
         
-        # Funktionierender Amazon-Suchlink mit deiner Partner-ID
-        amazon_base = "https://amazon.de"
-        amazon_link = amazon_base + data['suchbegriff_amazon'] + "&tag=" + self.amazon_id
+        # Sauber zusammengesetzter Amazon-Suchlink
+        amazon_link = "".join([
+            "https://amazon.de",
+            "/s?k=",
+            data['suchbegriff_amazon'],
+            "&tag=",
+            self.amazon_id
+        ])
         
         full_caption = (
             f"{data['caption']}\n\n"
@@ -77,11 +100,13 @@ class GhostPublisher:
         return data, full_caption
 
     def download_image(self, english_keyword):
-        """Lädt automatisch ein passendes quadratisches 1080x1080 Bild für Instagram herunter"""
         image_path = "post_image.jpg"
         clean_kw = english_keyword.replace(" ", ",")
-        img_base = "https://loremflickr.com"
-        url = img_base + clean_kw
+        url = "".join([
+            "https://loremflickr.com",
+            "/1080/1080/",
+            clean_kw
+        ])
         
         req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
         with urllib.request.urlopen(req) as response, open(image_path, 'wb') as out_file:
@@ -90,7 +115,6 @@ class GhostPublisher:
         return image_path
 
     def post_to_instagram(self, image_path, caption):
-        """Loggt sich bei Instagram ein und lädt das Bild + Caption hoch"""
         if not self.ig_user or not self.ig_pass:
             raise ValueError("INSTAGRAM_USERNAME oder INSTAGRAM_PASSWORD fehlen in den Secrets!")
 
