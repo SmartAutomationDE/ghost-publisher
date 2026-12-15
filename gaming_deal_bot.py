@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Gaming Deals DE - CEO Always-On Edition
-- Startet über GitHub-Cron alle 20 Minuten
-- Postet intern alle 3 Minuten einen Deal (18-Minuten-Fenster)
-- Deckt Gaming, PC, Konsolen, Zubehör, RGB, Stühle, Monitore, GPUs etc. ab
-- Nur echte Amazon-Deals mit Partner-ID
-- Deterministischer Dedup + CEO-Design
+Gaming Deals DE - Always-On Single-Post Edition
+Wird extern (z.B. cron-job.org) alle 2-3 Minuten getriggert und postet
+jeweils genau einen hochwertigen Amazon-Gaming-Deal auf Telegram.
 Dependencies: requests, Pillow, google-genai, instagrapi
 """
 
@@ -19,7 +16,6 @@ import random
 import re
 import sys
 import textwrap
-import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -47,12 +43,7 @@ SEEN_FILE = Path("seen_deals.json")
 OUTPUT_IMAGE = Path("gaming_deal_card.jpg")
 CHANNEL_HANDLE = "@Gaming_Deals_DE"
 
-# Scheduler-Parameter
-POST_INTERVAL_SEC = 180       # alle 3 Minuten posten
-RUN_WINDOW_MIN = 18           # 18-Minuten-Fenster pro Workflow-Lauf
-REFETCH_INTERVAL_SEC = 300    # Feeds alle 5 Minuten neu ziehen
 MAX_FEEDS_WORKERS = 6
-MAX_EMPTY_REFETCHES = 3
 
 HEADERS = {
     "User-Agent": (
@@ -110,7 +101,7 @@ RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
 
 
 # ---------------------------------------------------------------------------
-# Persistenz & IDs
+# Persistenz & deterministische IDs
 # ---------------------------------------------------------------------------
 def stable_hash(text: str) -> str:
     return hashlib.md5(text.encode("utf-8", errors="ignore")).hexdigest()[:14]
@@ -130,7 +121,7 @@ def load_seen() -> List[str]:
 def save_seen(seen: List[str]) -> None:
     try:
         SEEN_FILE.write_text(
-            json.dumps(seen[-1200:], ensure_ascii=False, indent=2),
+            json.dumps(seen[-1500:], ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except Exception as e:
@@ -138,7 +129,7 @@ def save_seen(seen: List[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Formatierung
+# Formatierung & Text-Helfer
 # ---------------------------------------------------------------------------
 def format_eur(value: float) -> str:
     return f"{value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " €"
@@ -215,7 +206,7 @@ def upgrade_amazon_image_url(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# MyDealz Feed-Parser (parallel)
+# MyDealz Feeds (parallel)
 # ---------------------------------------------------------------------------
 def parse_mydealz_feed(rss_url: str) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
@@ -320,7 +311,7 @@ def fetch_mydealz_feeds(seen: List[str]) -> List[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Amazon-Link-Auflösung (nur echte Amazon-Links, kein Suchlink-Fallback)
+# Amazon-Link-Auflösung
 # ---------------------------------------------------------------------------
 def extract_amazon_asin_from_text(text: str) -> Optional[str]:
     for pat in (
@@ -336,7 +327,6 @@ def extract_amazon_asin_from_text(text: str) -> Optional[str]:
 
 
 def resolve_amazon_link(deal: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
-    """Gibt (affiliate_link, asin) zurück. Kein Link => Deal wird verworfen."""
     page_url = deal.get("link", "")
     direct_amazon: Optional[str] = None
 
@@ -368,7 +358,7 @@ def resolve_amazon_link(deal: Dict[str, Any]) -> Tuple[Optional[str], Optional[s
 
 
 # ---------------------------------------------------------------------------
-# Originalbilder
+# Hochauflösende Originalbilder
 # ---------------------------------------------------------------------------
 def download_single_image(url: str) -> Optional[Image.Image]:
     if not url:
@@ -596,7 +586,7 @@ def generate_deal_caption(client: Optional[genai.Client], deal: Dict[str, Any]) 
 
 
 # ---------------------------------------------------------------------------
-# CEO-Deal-Card Rendering
+# Premium Deal-Card Rendering (1080x1080)
 # ---------------------------------------------------------------------------
 def get_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont:
     candidates = [
@@ -664,7 +654,6 @@ def paste_hero_ambient(
 ) -> None:
     x1, y1, x2, y2 = box
     target_w, target_h = x2 - x1, y2 - y1
-    target_ratio = target_w / target_h
     img_ratio = img.width / img.height
 
     ambient = ImageOps.fit(img, (target_w, target_h), method=RESAMPLE)
@@ -807,8 +796,9 @@ def render_deal_card(deal: Dict[str, Any], product_img: Optional[Image.Image]) -
     brand_font = get_font(24, bold=True)
     draw.text((58, H - 52), CHANNEL_HANDLE, font=brand_font, fill=(145, 165, 200))
 
+    # Pfeil-Fix: DejaVuSans unterstützt ↓ (U+2193), kein kaputtes Emoji-Kästchen mehr
     cta_font = get_font(27, bold=True)
-    cta = "👇 JETZT UNTEN SICHERN"
+    cta = "↓ JETZT UNTEN SICHERN"
     cb = draw.textbbox((0, 0), cta, font=cta_font)
     draw.text((W - (cb[2] - cb[0]) - 56, H - 54), cta, font=cta_font, fill=(0, 225, 255))
 
@@ -881,7 +871,7 @@ def post_to_instagram(image_path: Path, caption: str, deal_link: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Hauptschleife: 18 Minuten Fenster, alle 3 Minuten posten
+# Main (Single-Post-Modus: 1 Deal pro externem Trigger)
 # ---------------------------------------------------------------------------
 def main() -> int:
     if not AMAZON_AFFILIATE_ID:
@@ -889,92 +879,75 @@ def main() -> int:
         return 1
 
     seen = load_seen()
-    start = time.time()
-    window_end = start + RUN_WINDOW_MIN * 60
-    last_post = 0.0
-    last_fetch = 0.0
-    empty_refetches = 0
-    posts = 0
-    pool: List[Dict[str, Any]] = []
-
     gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-    while time.time() < window_end:
-        now = time.time()
+    deals = fetch_mydealz_feeds(seen)
+    if not deals:
+        print("Keine neuen Gaming-/Zubehör-Deals gefunden.")
+        return 0
 
-        # 1) Feeds laden / nachladen
-        if not pool or (now - last_fetch) >= REFETCH_INTERVAL_SEC:
-            new_deals = fetch_mydealz_feeds(seen)
-            existing_ids = {d["id"] for d in pool}
-            added = 0
-            for d in new_deals:
-                if d["id"] in seen or d["id"] in existing_ids:
-                    continue
-                pool.append(d)
-                existing_ids.add(d["id"])
-                added += 1
-            random.shuffle(pool)
-            last_fetch = now
-            print(f"Refetch: {len(new_deals)} roh, {added} neu -> Pool {len(pool)}")
-            if added == 0 and not pool:
-                empty_refetches += 1
-            else:
-                empty_refetches = 0
+    accessories = [d for d in deals if d["category"] == "ACCESSORY"]
+    games = [d for d in deals if d["category"] == "GAME"]
+    print(f"Gefunden: {len(accessories)} Zubehör-Deals, {len(games)} Spiele-Deals")
 
-        if not pool:
-            if empty_refetches >= MAX_EMPTY_REFETCHES:
-                print("Zu viele leere Refetches -> beende Lauf früh.")
-                break
-            sleep_for = min(60, window_end - time.time())
-            if sleep_for <= 0:
-                break
-            time.sleep(sleep_for)
-            continue
+    pool: List[Dict[str, Any]] = []
+    for d in accessories:
+        pool.extend([d, d, d])
+    for d in games:
+        weight = 3 if (d.get("discount") or 0) >= 50 else 2
+        pool.extend([d] * weight)
+    if not pool:
+        pool = deals
+    random.shuffle(pool)
 
-        # 2) Warten bis zum nächsten 3-Minuten-Tick
-        if last_post > 0:
-            wait_for = POST_INTERVAL_SEC - (time.time() - last_post)
-            if wait_for > 0:
-                if time.time() + wait_for > window_end:
-                    print("Fenster endet vor nächstem Post -> Abbruch.")
-                    break
-                time.sleep(wait_for)
+    selected_deal = None
+    amazon_link = None
+    asin = None
+    for deal in pool[:25]:
+        link, found_asin = resolve_amazon_link(deal)
+        if link:
+            selected_deal = deal
+            amazon_link = link
+            asin = found_asin
+            break
 
-        # 3) Nächsten Deal nehmen
-        deal = pool.pop(0)
-        if deal["id"] in seen:
-            continue
+    if not selected_deal or not amazon_link:
+        print("Kein Deal mit Amazon-Link auflösbar.")
+        return 0
 
-        link, asin = resolve_amazon_link(deal)
-        if not link:
-            print(f"Skip (kein Amazon-Link): {deal['title']}")
-            seen.append(deal["id"])
-            save_seen(seen)
-            time.sleep(1)
-            continue
+    print(
+        f"Ausgewählter Deal: {selected_deal['title']} | "
+        f"{selected_deal['price']} € | {selected_deal['category']} | ASIN={asin}"
+    )
+    print(f"Amazon-Link: {amazon_link}")
 
-        print(f"Poste: {deal['title']} | {deal.get('price')} € | ASIN={asin}")
+    product_img = download_original_image(selected_deal, amazon_link, asin)
+    card = render_deal_card(selected_deal, product_img)
+    card.save(OUTPUT_IMAGE, "JPEG", quality=94)
+    print(f"Deal-Karte gespeichert: {OUTPUT_IMAGE}")
 
-        product_img = download_original_image(deal, link, asin)
-        card = render_deal_card(deal, product_img)
-        card.save(OUTPUT_IMAGE, "JPEG", quality=94)
+    caption_base = generate_deal_caption(gemini_client, selected_deal)
+    tg_caption = f"{caption_base}\n\n#Anzeige #GamingDeal"
 
-        caption_base = generate_deal_caption(gemini_client, deal)
-        tg_caption = f"{caption_base}\n\n#Anzeige #GamingDeal"
+    posted_tg = post_to_telegram(OUTPUT_IMAGE, tg_caption, amazon_link, selected_deal)
 
-        ok = post_to_telegram(OUTPUT_IMAGE, tg_caption, link, deal)
-        if ok:
-            seen.append(deal["id"])
-            save_seen(seen)
-            last_post = time.time()
-            posts += 1
-            print(f"Erfolgreich gepostet ({posts} in diesem Lauf).")
-        else:
-            print("Telegram-Post fehlgeschlagen -> 60s Pause.")
-            time.sleep(60)
+    posted_ig = False
+    if INSTAGRAM_SESSION_ID:
+        ig_caption = (
+            f"{caption_base}\n\n"
+            "👉 Direktlink zum Deal findest du jetzt in der Story!\n"
+            "#Anzeige #Gaming #Deal"
+        )[:2200]
+        posted_ig = post_to_instagram(OUTPUT_IMAGE, ig_caption, amazon_link)
 
-    print(f"Lauf beendet. Insgesamt {posts} Deals in diesem Fenster gepostet.")
-    return 0
+    if posted_tg or posted_ig:
+        seen.append(selected_deal["id"])
+        save_seen(seen)
+        print("Deal als gesehen markiert.")
+        return 0
+
+    print("ERROR: Telegram konnte nicht posten.", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":
