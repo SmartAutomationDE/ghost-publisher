@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Gaming Deal Bot - Originalbild + DEAL-Badge
-Holt echte hochauflösende Originalbilder (Steam Hero / Amazon hiRes / Mydealz srcset)
-und postet eine scharfe 1080x1080-Deal-Karte mit Amazon-Partnerlink.
+Gaming Deals DE - CEO Edition
+High-Conversion Telegram Deal Bot mit Ambient-Hero-Cards, Originalbildern,
+deterministischem Dedup und dynamischem Amazon-Button.
 Dependencies: requests, Pillow, google-genai, instagrapi
 """
 
+import hashlib
 import html
 import io
 import json
@@ -18,10 +19,10 @@ import textwrap
 import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 
 import requests
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 from google import genai
 from google.genai import types
 from instagrapi import Client
@@ -39,6 +40,7 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 SEEN_FILE = Path("seen_deals.json")
 OUTPUT_IMAGE = Path("gaming_deal_card.jpg")
+CHANNEL_HANDLE = "@Gaming_Deals_DE"
 
 HEADERS = {
     "User-Agent": (
@@ -55,6 +57,7 @@ MYDEALZ_FEEDS = [
     "https://www.mydealz.de/rss/search?q=gaming+headset",
     "https://www.mydealz.de/rss/search?q=gaming+maus",
     "https://www.mydealz.de/rss/search?q=gaming+controller",
+    "https://www.mydealz.de/rss/search?q=gaming+tastatur",
 ]
 
 ACCESSORY_KEYWORDS = [
@@ -70,32 +73,39 @@ GAME_KEYWORDS = [
     "steam", "epic games", "gog", "key", "spiel", "game", "edition", "dlc",
     "season pass", "abo", "psn", "playstation store", "xbox game pass",
     "nintendo eshop", "bundle", "remaster", "trilogy", "collection",
-    "tomb raider", "cyberpunk", "fifa", "fc 25", "fc 26", "elden ring",
-    "call of duty", "gta", "red dead", "witcher", "resident evil",
 ]
 
 RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
 
 
 # ---------------------------------------------------------------------------
-# Hilfsfunktionen
+# Deterministische IDs & Persistenz
 # ---------------------------------------------------------------------------
+def stable_hash(text: str) -> str:
+    return hashlib.md5(text.encode("utf-8", errors="ignore")).hexdigest()[:14]
+
+
 def load_seen() -> List[str]:
     if SEEN_FILE.exists():
         try:
-            return json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+            data = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return data
         except Exception:
-            return []
+            pass
     return []
 
 
 def save_seen(seen: List[str]) -> None:
     SEEN_FILE.write_text(
-        json.dumps(seen[-500:], ensure_ascii=False, indent=2),
+        json.dumps(seen[-600:], ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
 
+# ---------------------------------------------------------------------------
+# Formatierung & Text-Helfer
+# ---------------------------------------------------------------------------
 def format_eur(value: float) -> str:
     return f"{value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " €"
 
@@ -104,7 +114,10 @@ def parse_german_price(text: str) -> Optional[float]:
     m = re.search(r"(\d{1,4}(?:[.,]\d{2}))\s*€", text)
     if not m:
         return None
-    return float(m.group(1).replace(".", "").replace(",", "."))
+    try:
+        return float(m.group(1).replace(".", "").replace(",", "."))
+    except ValueError:
+        return None
 
 
 def extract_discount(text: str) -> Optional[int]:
@@ -147,7 +160,6 @@ def clean_deal_title(title: str) -> str:
 
 def classify_deal(title: str, desc: str) -> str:
     text = f"{title} {desc}".lower()
-    # Erst auf Spiel prüfen, damit "Xbox-Spiel" nicht als Zubehör gilt
     if any(kw in text for kw in GAME_KEYWORDS):
         return "GAME"
     if any(kw in text for kw in ACCESSORY_KEYWORDS):
@@ -164,12 +176,17 @@ def upgrade_mydealz_image_url(url: str) -> str:
     return u.replace("?&", "?").rstrip("?&")
 
 
+def upgrade_amazon_image_url(url: str) -> str:
+    return re.sub(r"\._[A-Z0-9_,]+_\.(jpg|jpeg|png)", r"._SL1500_.\1", url, flags=re.I)
+
+
 # ---------------------------------------------------------------------------
-# Mydealz Feeds
+# MyDealz Feeds (mit deterministischem Dedup & Qualitätsfilter)
 # ---------------------------------------------------------------------------
 def fetch_mydealz_feeds(seen: List[str]) -> List[Dict[str, Any]]:
     deals: List[Dict[str, Any]] = []
-    seen_ids_run = set()
+    run_ids = set()
+    run_titles = set()
 
     for rss_url in MYDEALZ_FEEDS:
         try:
@@ -180,17 +197,29 @@ def fetch_mydealz_feeds(seen: List[str]) -> List[Dict[str, Any]]:
             root = ET.fromstring(resp.content)
             items = root.findall(".//item")[:20]
             print(f"Feed {rss_url}: {len(items)} Items")
+
             for item in items:
                 raw_title = (item.findtext("title") or "").strip()
                 link = (item.findtext("link") or "").strip()
                 desc = item.findtext("description") or ""
                 guid = (item.findtext("guid") or link or raw_title).strip()
-                deal_id = f"md_{abs(hash(guid))}"
-                if deal_id in seen or deal_id in seen_ids_run:
+
+                title_clean = clean_deal_title(raw_title)
+                if not title_clean or len(title_clean) < 3:
+                    continue
+
+                title_norm = re.sub(r"[^a-z0-9]+", "", title_clean.lower())[:50]
+                deal_id = f"md_{stable_hash(guid)}"
+
+                if deal_id in seen or deal_id in run_ids:
+                    continue
+                if title_norm in run_titles:
                     continue
 
                 price = parse_german_price(raw_title) or parse_german_price(desc)
                 discount = extract_discount(raw_title) or extract_discount(desc)
+
+                # Qualitätsfilter: entweder Preis oder Rabatt muss da sein
                 if price is None and discount is None:
                     continue
 
@@ -209,9 +238,16 @@ def fetch_mydealz_feeds(seen: List[str]) -> List[Dict[str, Any]]:
                     desc, re.I,
                 )
                 if m_old:
-                    old_price = float(m_old.group(1).replace(".", "").replace(",", "."))
+                    try:
+                        old_price = float(m_old.group(1).replace(".", "").replace(",", "."))
+                    except ValueError:
+                        old_price = None
                 elif price and discount:
                     old_price = round(price / (1 - discount / 100.0), 2)
+
+                # Rabatt aus Preisen berechnen, falls nicht vorhanden
+                if not discount and price and old_price and old_price > price:
+                    discount = int(round((1 - price / old_price) * 100))
 
                 image_candidates = []
                 if img_url:
@@ -224,7 +260,7 @@ def fetch_mydealz_feeds(seen: List[str]) -> List[Dict[str, Any]]:
 
                 deals.append({
                     "id": deal_id,
-                    "title": clean_deal_title(raw_title),
+                    "title": title_clean,
                     "category": category,
                     "price": price,
                     "old_price": old_price,
@@ -233,14 +269,15 @@ def fetch_mydealz_feeds(seen: List[str]) -> List[Dict[str, Any]]:
                     "image_candidates": image_candidates,
                     "link": link,
                 })
-                seen_ids_run.add(deal_id)
+                run_ids.add(deal_id)
+                run_titles.add(title_norm)
         except Exception as e:
             print(f"Mydealz Feed Fehler ({rss_url}): {e}")
     return deals
 
 
 # ---------------------------------------------------------------------------
-# Amazon-Link auflösen
+# Amazon-Link-Auflösung
 # ---------------------------------------------------------------------------
 def extract_amazon_asin_from_text(text: str) -> Optional[str]:
     for pat in (
@@ -255,7 +292,8 @@ def extract_amazon_asin_from_text(text: str) -> Optional[str]:
     return None
 
 
-def resolve_amazon_link(deal: Dict[str, Any]) -> Optional[str]:
+def resolve_amazon_link(deal: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """Gibt (affiliate_link, asin) zurück."""
     page_url = deal.get("link", "")
     direct_amazon: Optional[str] = None
 
@@ -270,35 +308,35 @@ def resolve_amazon_link(deal: Dict[str, Any]) -> Optional[str]:
                 if m:
                     direct_amazon = m.group(0)
                 if not direct_amazon:
-                    asin = extract_amazon_asin_from_text(page_html)
-                    if asin:
-                        direct_amazon = f"https://www.amazon.de/dp/{asin}"
+                    asin_found = extract_amazon_asin_from_text(page_html)
+                    if asin_found:
+                        direct_amazon = f"https://www.amazon.de/dp/{asin_found}"
         except Exception as e:
             print(f"Mydealz Seite Fehler: {e}")
 
     if direct_amazon:
         asin = extract_amazon_asin_from_text(direct_amazon)
         if asin:
-            return f"https://www.amazon.de/dp/{asin}?tag={AMAZON_AFFILIATE_ID}"
+            return f"https://www.amazon.de/dp/{asin}?tag={AMAZON_AFFILIATE_ID}", asin
         base = direct_amazon.split("?")[0]
-        return f"{base}?tag={AMAZON_AFFILIATE_ID}"
+        return f"{base}?tag={AMAZON_AFFILIATE_ID}", None
 
     title = clean_deal_title(deal.get("title", ""))
     if title:
         q = urllib.parse.quote_plus(title)
-        return f"https://www.amazon.de/s?k={q}&tag={AMAZON_AFFILIATE_ID}"
-    return None
+        return f"https://www.amazon.de/s?k={q}&tag={AMAZON_AFFILIATE_ID}", None
+    return None, None
 
 
 # ---------------------------------------------------------------------------
-# Original-Bild in hoher Auflösung holen
+# Hochauflösende Originalbilder
 # ---------------------------------------------------------------------------
 def download_single_image(url: str) -> Optional[Image.Image]:
     if not url:
         return None
     headers = dict(HEADERS)
     headers["Accept"] = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
-    if "media-amazon.com" in url or "ssl-images-amazon.com" in url:
+    if "media-amazon.com" in url or "ssl-images-amazon.com" in url or "amazon-adsystem.com" in url:
         headers["Referer"] = "https://www.amazon.de/"
     if "steamstatic.com" in url:
         headers["Referer"] = "https://store.steampowered.com/"
@@ -313,28 +351,17 @@ def download_single_image(url: str) -> Optional[Image.Image]:
     return None
 
 
-def upgrade_amazon_image_url(url: str) -> str:
-    """Amazon-Bild-URL auf hohe Auflösung (SL1500) umschreiben."""
-    # Beispiel: .../I/71abc._AC_SX425_.jpg -> .../I/71abc._SL1500_.jpg
-    return re.sub(r"\._[A-Z0-9_,]+_\.(jpg|jpeg|png)", r"._SL1500_.\1", url, flags=re.I)
-
-
 def fetch_steam_hero_image(title: str) -> Optional[Image.Image]:
-    """Holt das offizielle hochauflösende Steam-Artwork (bis 3840px) für Spiele."""
     clean = clean_deal_title(title)
     search_term = re.sub(
         r"(?i)\b(definitive|deluxe|gold|ultimate|complete|premium|standard)\s+edition\b",
-        "",
-        clean,
-    ).strip()
-    if not search_term:
-        search_term = clean
+        "", clean,
+    ).strip() or clean
     try:
         r = requests.get(
             "https://store.steampowered.com/api/storesearch/",
             params={"term": search_term, "l": "german", "cc": "DE"},
-            headers=HEADERS,
-            timeout=15,
+            headers=HEADERS, timeout=15,
         )
         if r.status_code != 200:
             return None
@@ -344,12 +371,11 @@ def fetch_steam_hero_image(title: str) -> Optional[Image.Image]:
         appid = items[0].get("id")
         if not appid:
             return None
-
         urls = [
             f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/library_hero.jpg",
             f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero.jpg",
             f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/capsule_616x353.jpg",
-            f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/header.jpg",
+            f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/capsule_616x353.jpg",
         ]
         for u in urls:
             img = download_single_image(u)
@@ -361,42 +387,57 @@ def fetch_steam_hero_image(title: str) -> Optional[Image.Image]:
     return None
 
 
-def fetch_amazon_highres_image(amazon_link: str) -> Optional[Image.Image]:
-    """Holt das echte hochauflösende Amazon-Produktbild (hiRes / SL1500)."""
-    asin = extract_amazon_asin_from_text(amazon_link)
+def fetch_amazon_highres_image(asin: Optional[str], amazon_link: str) -> Optional[Image.Image]:
+    candidates: List[str] = []
+
+    if asin:
+        # Offizielle Amazon-Partner-Image-URLs + direkte Produktbild-Pfade
+        candidates.extend([
+            (
+                "https://ws-eu.amazon-adsystem.com/widgets/q?_encoding=UTF8"
+                f"&ASIN={asin}&Format=_SL1000_&ID=AsinImage"
+                f"&MarketPlace=DE&ServiceVersion=20070822&WS=1&tag={AMAZON_AFFILIATE_ID}"
+            ),
+            f"https://m.media-amazon.com/images/P/{asin}.01._SL1500_.jpg",
+            f"https://images-eu.ssl-images-amazon.com/images/P/{asin}.01._SL1500_.jpg",
+        ])
+
+    for img_url in candidates:
+        img = download_single_image(img_url)
+        if img and img.width >= 400:
+            print(f"Amazon Originalbild geladen: {img.width}x{img.height}")
+            return img
+
+    # Fallback: Amazon-Seite scrapen
     url = f"https://www.amazon.de/dp/{asin}" if asin else amazon_link
     try:
         resp = requests.get(url, headers=HEADERS, timeout=20)
-        if resp.status_code != 200:
-            return None
-        text = resp.text.replace("\\/", "/")
-        candidates: List[str] = []
-
-        for pat in (
-            r'"hiRes"\s*:\s*"(https://[^"]+)"',
-            r'"large"\s*:\s*"(https://[^"]+)"',
-            r'data-old-hires="(https://[^"]+)"',
-            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
-            r'<img[^>]+id="landingImage"[^>]+src="(https://[^"]+)"',
-        ):
-            m = re.search(pat, text, flags=re.I)
-            if m:
-                raw_url = html.unescape(m.group(1))
-                candidates.append(upgrade_amazon_image_url(raw_url))
-                candidates.append(raw_url)
-
-        for img_url in candidates:
-            img = download_single_image(img_url)
-            if img:
-                print(f"Amazon Originalbild geladen: {img.width}x{img.height}")
-                return img
+        if resp.status_code == 200:
+            text = resp.text.replace("\\/", "/")
+            page_candidates: List[str] = []
+            for pat in (
+                r'"hiRes"\s*:\s*"(https://[^"]+)"',
+                r'"large"\s*:\s*"(https://[^"]+)"',
+                r'data-old-hires="(https://[^"]+)"',
+                r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+                r'<img[^>]+id="landingImage"[^>]+src="(https://[^"]+)"',
+            ):
+                m = re.search(pat, text, flags=re.I)
+                if m:
+                    raw = html.unescape(m.group(1))
+                    page_candidates.append(upgrade_amazon_image_url(raw))
+                    page_candidates.append(raw)
+            for img_url in list(dict.fromkeys(page_candidates))[:6]:
+                img = download_single_image(img_url)
+                if img:
+                    print(f"Amazon Originalbild geladen (Page): {img.width}x{img.height}")
+                    return img
     except Exception as e:
         print(f"Amazon Bild Fehler: {e}")
     return None
 
 
 def fetch_mydealz_highres_image(page_url: str) -> Optional[Image.Image]:
-    """Holt das größte verfügbare Bild von der Mydealz-Deal-Seite (srcset / og:image)."""
     if not page_url or "mydealz.de" not in page_url:
         return None
     try:
@@ -404,17 +445,14 @@ def fetch_mydealz_highres_image(page_url: str) -> Optional[Image.Image]:
         if resp.status_code != 200:
             return None
         text = resp.text.replace("\\/", "/")
-
         candidates: List[str] = []
 
-        # srcset auswerten und größte URL nehmen
         for srcset in re.findall(r'srcset="([^"]+)"', text, flags=re.I):
-            parts = [p.strip().split(" ")[0] for p in srcset.split(",") if p.strip()]
-            for p in parts:
+            for part in srcset.split(","):
+                p = part.strip().split(" ")[0]
                 if p.startswith("http"):
                     candidates.append(upgrade_mydealz_image_url(p))
 
-        # og:image / twitter:image / JSON image
         for pat in (
             r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
             r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)["\']',
@@ -426,11 +464,9 @@ def fetch_mydealz_highres_image(page_url: str) -> Optional[Image.Image]:
                 candidates.append(upgrade_mydealz_image_url(u))
                 candidates.append(u)
 
-        # Deduplizieren und absteigend nach URL-Hinweisen sortieren
-        unique = list(dict.fromkeys([c for c in candidates if c]))
-        for img_url in unique[:8]:
+        for img_url in list(dict.fromkeys(candidates))[:8]:
             img = download_single_image(img_url)
-            if img:
+            if img and img.width >= 500:
                 print(f"Mydealz Originalbild geladen: {img.width}x{img.height}")
                 return img
     except Exception as e:
@@ -438,23 +474,20 @@ def fetch_mydealz_highres_image(page_url: str) -> Optional[Image.Image]:
     return None
 
 
-def download_original_image(deal: Dict[str, Any], amazon_link: str) -> Optional[Image.Image]:
-    """Reihenfolge: Steam Hero -> Amazon hiRes -> Mydealz srcset -> RSS-Fallback."""
+def download_original_image(deal: Dict[str, Any], amazon_link: str, asin: Optional[str]) -> Optional[Image.Image]:
     if deal.get("category") == "GAME":
         img = fetch_steam_hero_image(deal.get("title", ""))
         if img:
             return img
 
-    if amazon_link:
-        img = fetch_amazon_highres_image(amazon_link)
-        if img:
-            return img
+    img = fetch_amazon_highres_image(asin, amazon_link)
+    if img:
+        return img
 
     img = fetch_mydealz_highres_image(deal.get("link", ""))
     if img:
         return img
 
-    # Fallback: RSS-Kandidaten
     best_img: Optional[Image.Image] = None
     best_width = 0
     for url in deal.get("image_candidates", []):
@@ -466,47 +499,67 @@ def download_original_image(deal: Dict[str, Any], amazon_link: str) -> Optional[
 
 
 # ---------------------------------------------------------------------------
-# Gemini Caption
+# CEO-Copywriting (Gemini)
 # ---------------------------------------------------------------------------
 def generate_deal_caption(client: Optional[genai.Client], deal: Dict[str, Any]) -> str:
-    price_str = format_eur(deal["price"]) if deal.get("price") else "Top-Preis"
-    old_str = format_eur(deal["old_price"]) if deal.get("old_price") else ""
+    price = deal.get("price")
+    old_price = deal.get("old_price")
     discount = deal.get("discount")
     title = clean_deal_title(deal.get("title", "Gaming Deal"))
 
-    fallback = (
-        f"🎮 {title}\n"
-        f"🔥 Jetzt nur {price_str}"
-        + (f" statt {old_str}" if old_str else "")
-        + (f" (-{discount}%)" if discount else "")
-        + "\n👉 Jetzt zuschlagen, solange der Deal läuft!"
-    )
+    price_str = format_eur(price) if price else "Top-Preis"
+    old_str = format_eur(old_price) if old_price else ""
+    savings = ""
+    if price and old_price and old_price > price:
+        savings = format_eur(old_price - price)
+
+    fallback_lines = [f"🎮 {title}"]
+    if price:
+        line = f"🔥 Jetzt nur {price_str}"
+        if old_str:
+            line += f" statt {old_str}"
+        if discount:
+            line += f" (-{discount}%)"
+        fallback_lines.append(line)
+    if savings:
+        fallback_lines.append(f"💰 Du sparst {savings}!")
+    fallback_lines.append("⚡ Deal bei Amazon sichern, solange er läuft!")
+    fallback = "\n".join(fallback_lines)
+
     if client is None:
         return fallback
 
     prompt = (
-        "Schreibe eine kurze, packende deutsche Deal-Beschreibung für Telegram (max 3 Zeilen).\n"
+        "Du bist ein Top-Conversion Copywriter für einen deutschen Gaming-Deal-Kanal auf Telegram.\n"
+        "Schreibe eine extrem knackige, hochkonvertierende deutsche Caption (max. 4 Zeilen, max. 380 Zeichen).\n"
         f"Produkt: {title}\n"
         f"Preis: {price_str}\n"
         f"Alter Preis: {old_str or 'unbekannt'}\n"
+        f"Du sparst: {savings or 'unbekannt'}\n"
         f"Rabatt: {discount or '?'}%\n"
-        "Regeln: Keine Hashtags, kein Link im Text, 1-2 Emojis, knackiger Call-to-Action am Ende."
+        "WICHTIG:\n"
+        "- Der Button unter dem Post führt zu AMAZON.\n"
+        "- Erwähne NIEMALS andere Shops wie Nintendo eShop, PlayStation Store, MediaMarkt oder Steam als Kaufort!\n"
+        "- Keine Hashtags, keine URL im Text, keine erfundenen Fakten.\n"
+        "- Aufbau: 1 starke Hook-Zeile mit Emoji + Preis/Ersparnis, 1-2 Zeilen Mehrwert/Genre, 1 Zeile Dringlichkeit/CTA.\n"
+        "Gib nur den Caption-Text zurück."
     )
     try:
         resp = client.models.generate_content(
             model=GEMINI_MODEL,
             contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.7, max_output_tokens=120),
+            config=types.GenerateContentConfig(temperature=0.65, max_output_tokens=160),
         )
         text = (resp.text or "").strip()
-        return text if text else fallback
+        if text:
+            return text[:420]
     except Exception as e:
         print(f"Gemini Caption Fehler: {e}")
-        return fallback
+    return fallback
 
 
 # ---------------------------------------------------------------------------
-# Karte rendern (wieder schlicht mit DEAL-Badge)
+# Premium Deal-Card Rendering (1080x1080)
 # ---------------------------------------------------------------------------
 def get_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont:
     candidates = [
@@ -522,150 +575,265 @@ def get_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default()
 
 
-def make_rgb_background(size: int = 1080) -> Image.Image:
-    bg = Image.new("RGB", (size, size), (8, 10, 16))
+def make_ambient_background(size: int, product_img: Optional[Image.Image]) -> Image.Image:
+    """Dunkler Gaming-Hintergrund; falls Produktbild vorhanden, dessen Farben stark geblurrt einfließen."""
+    bg = Image.new("RGB", (size, size), (6, 8, 14))
     draw = ImageDraw.Draw(bg)
     for y in range(size):
         t = y / size
-        draw.line([(0, y), (size, y)], fill=(int(8 + 8 * t), int(10 + 10 * t), int(16 + 22 * t)))
+        draw.line([(0, y), (size, y)], fill=(int(6 + 10 * t), int(8 + 12 * t), int(14 + 24 * t)))
 
-    glow = Image.new("RGB", (size, size), (0, 0, 0))
-    gdraw = ImageDraw.Draw(glow)
-    gdraw.ellipse((-260, -260, 420, 420), fill=(0, 150, 255))
-    gdraw.ellipse((660, 560, 1360, 1260), fill=(160, 0, 255))
-    gdraw.ellipse((300, -300, 900, 300), fill=(0, 255, 190))
-    glow = glow.filter(ImageFilter.GaussianBlur(180))
-    return Image.blend(bg, glow, alpha=0.32)
-
-
-def paste_rounded(canvas: Image.Image, img: Image.Image, box: tuple, radius: int = 36) -> None:
-    x1, y1, x2, y2 = box
-    target_w, target_h = x2 - x1, y2 - y1
-    img_ratio = img.width / img.height
-    target_ratio = target_w / target_h
-
-    if img_ratio > target_ratio:
-        new_h = target_h
-        new_w = int(target_h * img_ratio)
-    else:
-        new_w = target_w
-        new_h = int(target_w / img_ratio)
-
-    # Wenn Originalbild größer ist -> sauberes Downscaling (bleibt scharf)
-    resized = img.resize((new_w, new_h), RESAMPLE)
-
-    # Nur bei echten Upscales (kleines Bild) leicht nachschärfen
-    if img.width < target_w:
+    if product_img is not None:
         try:
-            resized = resized.filter(ImageFilter.UnsharpMask(radius=1.5, percent=110, threshold=2))
+            amb = ImageOps.fit(product_img, (size, size), method=RESAMPLE)
+            amb = amb.filter(ImageFilter.GaussianBlur(90))
+            bg = Image.blend(bg, amb, alpha=0.32)
         except Exception:
             pass
 
-    left = (new_w - target_w) // 2
-    top = (new_h - target_h) // 2
-    cropped = resized.crop((left, top, left + target_w, top + target_h))
+    glow = Image.new("RGB", (size, size), (0, 0, 0))
+    gdraw = ImageDraw.Draw(glow)
+    gdraw.ellipse((-260, -260, 420, 420), fill=(0, 145, 255))
+    gdraw.ellipse((660, 560, 1360, 1260), fill=(155, 0, 255))
+    gdraw.ellipse((320, -280, 880, 280), fill=(0, 240, 175))
+    glow = glow.filter(ImageFilter.GaussianBlur(185))
+    return Image.blend(bg, glow, alpha=0.30)
 
+
+def draw_pill(
+    draw: ImageDraw.ImageDraw,
+    xy: Tuple[int, int],
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    bg_rgba: Tuple[int, int, int, int],
+    text_fill: Tuple[int, int, int],
+    pad_x: int = 24,
+    pad_y: int = 12,
+    radius: int = 18,
+) -> Tuple[int, int, int, int]:
+    x, y = xy
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    rect = (x, y, x + tw + pad_x * 2, y + th + pad_y * 2)
+    draw.rounded_rectangle(rect, radius=radius, fill=bg_rgba)
+    draw.text((x + pad_x, y + pad_y - bbox[1] // 4), text, font=font, fill=text_fill)
+    return rect
+
+
+def paste_hero_ambient(
+    canvas: Image.Image,
+    img: Image.Image,
+    box: Tuple[int, int, int, int],
+    radius: int = 42,
+) -> None:
+    """
+    Hochwertiger Hero-Bereich:
+    - geblurrter Ambient-Hintergrund aus demselben Bild
+    - scharfes Produktbild im Vordergrund (Cover bei 16:9, Contain bei Quadrat/Hochformat)
+    - Schatten + Neon-Rahmen
+    """
+    x1, y1, x2, y2 = box
+    target_w, target_h = x2 - x1, y2 - y1
+    target_ratio = target_w / target_h
+    img_ratio = img.width / img.height
+
+    # 1. Ambient-Blur-Fläche füllen
+    ambient = ImageOps.fit(img, (target_w, target_h), method=RESAMPLE)
+    ambient = ambient.filter(ImageFilter.GaussianBlur(28))
+    ambient = Image.blend(ambient, Image.new("RGB", (target_w, target_h), (8, 10, 16)), alpha=0.35)
+
+    if 1.45 <= img_ratio <= 2.15:
+        # 16:9 / Artwork -> sauber füllend croppen (scharf)
+        fg = ImageOps.fit(img, (target_w, target_h), method=RESAMPLE)
+        try:
+            fg = fg.filter(ImageFilter.UnsharpMask(radius=1.2, percent=95, threshold=2))
+        except Exception:
+            pass
+        combined = fg
+    else:
+        # Quadrat / Hochformat (Hardware, Konsole, Box) -> scharfes Contain über Ambient
+        max_w = target_w - 40
+        max_h = target_h - 36
+        scale = min(max_w / img.width, max_h / img.height)
+        new_w = max(1, int(img.width * scale))
+        new_h = max(1, int(img.height * scale))
+        fg = img.resize((new_w, new_h), RESAMPLE)
+        if new_w > img.width:
+            try:
+                fg = fg.filter(ImageFilter.UnsharpMask(radius=1.4, percent=100, threshold=2))
+            except Exception:
+                pass
+        combined = ambient.copy()
+        # Weicher Schatten hinter dem freigestellten Produktkasten
+        shadow = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+        sdraw = ImageDraw.Draw(shadow)
+        px = (target_w - new_w) // 2
+        py = (target_h - new_h) // 2
+        sdraw.rounded_rectangle((px - 10, py + 10, px + new_w + 10, py + new_h + 24), radius=26, fill=(0, 0, 0, 170))
+        shadow = shadow.filter(ImageFilter.GaussianBlur(22))
+        combined = Image.alpha_composite(combined.convert("RGBA"), shadow).convert("RGB")
+        combined.paste(fg, (px, py))
+
+    # 2. Rounded Mask
     mask = Image.new("L", (target_w, target_h), 0)
     mdraw = ImageDraw.Draw(mask)
     mdraw.rounded_rectangle((0, 0, target_w, target_h), radius=radius, fill=255)
 
-    canvas.paste(cropped, (x1, y1), mask)
+    # 3. Drop Shadow auf Canvas
+    shadow_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    shdraw = ImageDraw.Draw(shadow_layer)
+    shdraw.rounded_rectangle((x1 + 6, y1 + 18, x2 + 6, y2 + 22), radius=radius, fill=(0, 0, 0, 185))
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(26))
+    canvas.alpha_composite(shadow_layer)
+
+    # 4. Bild einfügen
+    canvas.paste(combined, (x1, y1), mask)
+
+    # 5. Feiner Neon-/Glas-Rahmen
     draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle(box, radius=radius, outline=(45, 55, 80), width=4)
+    draw.rounded_rectangle(box, radius=radius, outline=(55, 195, 255, 150), width=3)
+    draw.rounded_rectangle((x1 + 2, y1 + 2, x2 - 2, y2 - 2), radius=radius - 2, outline=(255, 255, 255, 30), width=1)
 
 
 def render_deal_card(deal: Dict[str, Any], product_img: Optional[Image.Image]) -> Image.Image:
     W = H = 1080
-    card = make_rgb_background(W).convert("RGBA")
-    draw = ImageDraw.Draw(card)
+    bg = make_ambient_background(W, product_img).convert("RGBA")
+    draw = ImageDraw.Draw(bg)
 
-    # Nur ein schlichtes DEAL-Badge oben links (wie im ersten Screenshot)
-    badge_font = get_font(34, bold=True)
-    badge_text = "DEAL"
-    bb = draw.textbbox((0, 0), badge_text, font=badge_font)
-    bw, bh = bb[2] - bb[0], bb[3] - bb[1]
-    draw.rounded_rectangle((48, 44, 48 + bw + 44, 44 + bh + 28), radius=18, fill=(0, 190, 255, 230))
-    draw.text((48 + 22, 44 + 10), badge_text, font=badge_font, fill=(8, 10, 16))
+    # ------------------------------------------------------------------
+    # Top-Bar: Links DEAL-Badge, Rechts Rabatt-Badge
+    # ------------------------------------------------------------------
+    badge_font = get_font(30, bold=True)
+    draw_pill(
+        draw, (56, 44), "DEAL", badge_font,
+        bg_rgba=(0, 215, 255, 235), text_fill=(6, 10, 16),
+        pad_x=24, pad_y=12, radius=16,
+    )
 
-    # Rabatt-Badge oben rechts (falls vorhanden)
     discount = deal.get("discount")
     if discount:
+        disc_font = get_font(32, bold=True)
         disc_text = f"-{discount}%"
-        dfont = get_font(38, bold=True)
-        db = draw.textbbox((0, 0), disc_text, font=dfont)
+        db = draw.textbbox((0, 0), disc_text, font=disc_font)
         dw, dh = db[2] - db[0], db[3] - db[1]
-        x2 = W - 48
-        x1 = x2 - (dw + 48)
-        draw.rounded_rectangle((x1, 44, x2, 44 + dh + 30), radius=18, fill=(255, 45, 110, 235))
-        draw.text((x1 + 24, 44 + 10), disc_text, font=dfont, fill=(255, 255, 255))
+        pill_w = dw + 44
+        x2 = W - 56
+        x1 = x2 - pill_w
+        draw.rounded_rectangle((x1, 44, x2, 44 + dh + 26), radius=16, fill=(255, 42, 105, 240))
+        draw.text((x1 + 22, 44 + 12 - db[1] // 4), disc_text, font=disc_font, fill=(255, 255, 255))
 
-    # Produktbild groß
-    img_box = (70, 170, W - 70, 700)
+    # ------------------------------------------------------------------
+    # Hero-Bildbereich
+    # ------------------------------------------------------------------
+    hero_box = (56, 132, W - 56, 640)
     if product_img is not None:
-        paste_rounded(card, product_img, img_box, radius=40)
+        paste_hero_ambient(bg, product_img, hero_box, radius=42)
+        draw = ImageDraw.Draw(bg)
     else:
-        draw.rounded_rectangle(img_box, radius=40, fill=(20, 24, 36), outline=(60, 70, 100), width=3)
+        draw.rounded_rectangle(hero_box, radius=42, fill=(18, 22, 34), outline=(55, 65, 95), width=3)
         ph_font = get_font(40, bold=False)
         ph = "Gaming Deal"
         pb = draw.textbbox((0, 0), ph, font=ph_font)
-        draw.text(((W - (pb[2] - pb[0])) // 2, 410), ph, font=ph_font, fill=(140, 150, 180))
+        draw.text(((W - (pb[2] - pb[0])) // 2, 360), ph, font=ph_font, fill=(140, 150, 180))
 
-    # Titel (max 2 Zeilen)
+    # ------------------------------------------------------------------
+    # Titel (max. 2 Zeilen, sauber gekürzt)
+    # ------------------------------------------------------------------
     title = clean_deal_title(deal.get("title", "Gaming Deal"))
-    title_font = get_font(44, bold=True)
-    wrapped_all = textwrap.wrap(title, width=32)
+    title_font = get_font(46, bold=True)
+    wrapped_all = textwrap.wrap(title, width=31)
     if len(wrapped_all) > 2:
         wrapped = wrapped_all[:2]
-        wrapped[1] = wrapped[1][:29].rstrip() + "…"
+        wrapped[1] = wrapped[1][:27].rstrip() + "…"
     else:
         wrapped = wrapped_all
-    ty = 730
+
+    ty = 668
     for line in wrapped:
-        draw.text((70, ty), line, font=title_font, fill=(255, 255, 255))
+        # dezenter Schatten für Lesbarkeit
+        draw.text((60, ty + 3), line, font=title_font, fill=(0, 0, 0))
+        draw.text((58, ty), line, font=title_font, fill=(248, 250, 255))
         ty += 56
 
-    # Preis-Badge + alter Preis
+    # ------------------------------------------------------------------
+    # Preis-Block unten
+    # ------------------------------------------------------------------
     price = deal.get("price")
     old_price = deal.get("old_price")
+
     if price is not None:
         price_text = format_eur(price)
-        price_font = get_font(96, bold=True)
+        price_font = get_font(94, bold=True)
         pb = draw.textbbox((0, 0), price_text, font=price_font)
         pw, ph = pb[2] - pb[0], pb[3] - pb[1]
 
-        bx1, by1 = 60, 870
-        bx2, by2 = bx1 + pw + 56, by1 + ph + 36
-        draw.rounded_rectangle((bx1, by1, bx2, by2), radius=28, fill=(0, 235, 160, 240))
-        draw.text((bx1 + 28, by1 + 6), price_text, font=price_font, fill=(6, 12, 10))
+        bx1, by1 = 56, 852
+        bx2, by2 = bx1 + pw + 56, by1 + ph + 34
 
+        # Neon-Schatten hinter Preis-Pill
+        glow_layer = Image.new("RGBA", bg.size, (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(glow_layer)
+        gdraw.rounded_rectangle((bx1, by1, bx2, by2), radius=28, fill=(0, 255, 170, 130))
+        glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(22))
+        bg.alpha_composite(glow_layer)
+        draw = ImageDraw.Draw(bg)
+
+        draw.rounded_rectangle((bx1, by1, bx2, by2), radius=28, fill=(0, 238, 160, 250))
+        draw.text((bx1 + 28, by1 + 8 - pb[1] // 4), price_text, font=price_font, fill=(4, 14, 10))
+
+        # Alter Preis + Ersparnis rechts daneben
+        info_x = bx2 + 26
+        info_y = by1 + 8
         if old_price and old_price > price:
             old_text = format_eur(old_price)
-            old_font = get_font(42, bold=False)
-            ox = bx2 + 28
-            oy = by1 + 28
-            draw.text((ox, oy), old_text, font=old_font, fill=(170, 180, 200))
-            ob = draw.textbbox((ox, oy), old_text, font=old_font)
-            draw.line((ob[0], (ob[1] + ob[3]) // 2, ob[2], (ob[1] + ob[3]) // 2), fill=(255, 70, 90), width=5)
+            old_font = get_font(38, bold=False)
+            ob = draw.textbbox((info_x, info_y), old_text, font=old_font)
+            draw.text((info_x, info_y), old_text, font=old_font, fill=(165, 175, 195))
+            mid_y = (ob[1] + ob[3]) // 2
+            draw.line((ob[0], mid_y, ob[2], mid_y), fill=(255, 70, 95), width=5)
 
-    # Unten rechts wieder wie im ersten Screenshot
-    cta_font = get_font(28, bold=True)
-    cta = "LINK IN BIO / STORY"
+            savings_val = old_price - price
+            save_text = f"Du sparst {format_eur(savings_val)}"
+            save_font = get_font(30, bold=True)
+            draw.text((info_x, info_y + 54), save_text, font=save_font, fill=(0, 240, 170))
+
+    # ------------------------------------------------------------------
+    # Footer: Telegram-CTA + Branding
+    # ------------------------------------------------------------------
+    # Links: Branding
+    brand_font = get_font(24, bold=True)
+    draw.text((58, H - 52), CHANNEL_HANDLE, font=brand_font, fill=(145, 165, 200))
+
+    # Rechts: klarer Telegram-Hinweis statt "Link in Bio"
+    cta_font = get_font(27, bold=True)
+    cta = "👇 JETZT UNTEN SICHERN"
     cb = draw.textbbox((0, 0), cta, font=cta_font)
-    draw.text((W - (cb[2] - cb[0]) - 60, H - 52), cta, font=cta_font, fill=(130, 220, 255))
+    draw.text((W - (cb[2] - cb[0]) - 56, H - 54), cta, font=cta_font, fill=(0, 225, 255))
 
-    return card.convert("RGB")
+    return bg.convert("RGB")
 
 
 # ---------------------------------------------------------------------------
-# Telegram / Instagram
+# Telegram & optional Instagram
 # ---------------------------------------------------------------------------
-def post_to_telegram(image_path: Path, caption: str, deal_link: str) -> bool:
+def post_to_telegram(image_path: Path, caption: str, deal_link: str, deal: Dict[str, Any]) -> bool:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("Telegram übersprungen (keine Zugangsdaten).")
         return False
+
+    price = deal.get("price")
+    if price:
+        btn_text = f"🛒 Jetzt für {format_eur(price)} bei Amazon sichern"
+    else:
+        btn_text = "🛒 Jetzt bei Amazon ansehen"
+
+    # Telegram Button-Text auf max. 64 Zeichen begrenzen
+    if len(btn_text) > 64:
+        btn_text = "🛒 Jetzt bei Amazon sichern"
+
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
     reply_markup = json.dumps({
-        "inline_keyboard": [[{"text": "🛒 Jetzt zum Deal", "url": deal_link}]]
+        "inline_keyboard": [[{"text": btn_text, "url": deal_link}]]
     })
     try:
         with image_path.open("rb") as f:
@@ -729,42 +897,65 @@ def main() -> int:
     games = [d for d in deals if d["category"] == "GAME"]
     print(f"Gefunden: {len(accessories)} Zubehör-Deals, {len(games)} Spiele-Deals")
 
+    # CEO-Gewichtung: Zubehör/Hardware bevorzugen (höhere Provision & Warenkorb),
+    # echte Preishammer-Spiele mit hohem Rabatt ebenfalls stark gewichten.
     pool: List[Dict[str, Any]] = []
-    for _ in range(3):
-        pool.extend(accessories)
-    for _ in range(2):
-        pool.extend(games)
+    for d in accessories:
+        pool.append(d)
+        pool.append(d)
+        pool.append(d)
+    for d in games:
+        weight = 3 if (d.get("discount") or 0) >= 50 else 2
+        for _ in range(weight):
+            pool.append(d)
+
     if not pool:
         pool = deals
     random.shuffle(pool)
 
     selected_deal = None
     amazon_link = None
-    for deal in pool[:12]:
-        link = resolve_amazon_link(deal)
+    asin = None
+    for deal in pool[:15]:
+        link, found_asin = resolve_amazon_link(deal)
         if link:
             selected_deal = deal
             amazon_link = link
+            asin = found_asin
             break
 
     if not selected_deal or not amazon_link:
         print("Kein Deal mit Amazon-Link auflösbar.")
         return 0
 
-    print(f"Ausgewählter Deal: {selected_deal['title']} | {selected_deal['price']} € | {selected_deal['category']}")
+    print(
+        f"Ausgewählter Deal: {selected_deal['title']} | "
+        f"{selected_deal['price']} € | {selected_deal['category']} | ASIN={asin}"
+    )
     print(f"Amazon-Link: {amazon_link}")
 
-    product_img = download_original_image(selected_deal, amazon_link)
+    product_img = download_original_image(selected_deal, amazon_link, asin)
     card = render_deal_card(selected_deal, product_img)
-    card.save(OUTPUT_IMAGE, "JPEG", quality=92)
+    card.save(OUTPUT_IMAGE, "JPEG", quality=94)
     print(f"Deal-Karte gespeichert: {OUTPUT_IMAGE}")
 
     gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
     caption_base = generate_deal_caption(gemini_client, selected_deal)
     tg_caption = f"{caption_base}\n\n#Anzeige #GamingDeal"
 
-    posted_tg = post_to_telegram(OUTPUT_IMAGE, tg_caption, amazon_link)
-    if posted_tg:
+    posted_tg = post_to_telegram(OUTPUT_IMAGE, tg_caption, amazon_link, selected_deal)
+
+    # Instagram bleibt deaktiviert, solange INSTAGRAM_SESSION_ID nicht im Workflow gesetzt ist
+    posted_ig = False
+    if INSTAGRAM_SESSION_ID:
+        ig_caption = (
+            f"{caption_base}\n\n"
+            "👉 Direktlink zum Deal findest du jetzt in der Story!\n"
+            "#Anzeige #Gaming #Deal"
+        )[:2200]
+        posted_ig = post_to_instagram(OUTPUT_IMAGE, ig_caption, amazon_link)
+
+    if posted_tg or posted_ig:
         seen.append(selected_deal["id"])
         save_seen(seen)
         print("Deal als gesehen markiert.")
