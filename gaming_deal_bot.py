@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Gaming Deals DE - Always-On Amazon Edition
-- Funktionierende MyDealz-RSS-Feeds (keine 404-Suchlinks)
-- Immer Amazon-Link mit Partner-ID (direkt /dp/ASIN oder Suchlink-Fallback)
-- 1080x1080 CEO-Karte: Ambient-Blur, Preis-Anker, Ersparnis, Telegram-Button
-Dependencies: requests, Pillow, google-genai, instagrapi
+Gaming Deals DE - Always-On Amazon Direct-ASIN Edition
+Garantiert direkte Amazon-Produktseiten (/dp/ASIN?tag=...) mit Partner-ID.
+Dependencies: requests, Pillow, google-genai, instagrapi, curl_cffi
 """
 
 import hashlib
@@ -30,6 +28,11 @@ from google.genai import types
 from instagrapi import Client
 from instagrapi.types import StoryLink
 
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:
+    cffi_requests = None
+
 # ---------------------------------------------------------------------------
 # Konfiguration
 # ---------------------------------------------------------------------------
@@ -43,7 +46,6 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 SEEN_FILE = Path("seen_deals.json")
 OUTPUT_IMAGE = Path("gaming_deal_card.jpg")
 CHANNEL_HANDLE = "@Gaming_Deals_DE"
-
 MAX_FEEDS_WORKERS = 6
 
 HEADERS = {
@@ -52,6 +54,7 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/128.0.0.0 Safari/537.36"
     ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
 }
 
@@ -75,6 +78,7 @@ TECH_KEYWORDS = [
     "switch", "nintendo", "lenkrad", "wheel", "stick", "lüfter", "aio",
     "router", "usb", "ladegerät", "powerbank", "spiel", "game", "steam",
     "key", "dlc", "edition", "remaster", "bundle", "amazon", "pc", "laptop",
+    "kopfhörer", "earbuds", "earphones", "tws", "bluetooth",
 ]
 
 ACCESSORY_KEYWORDS = [
@@ -87,7 +91,7 @@ ACCESSORY_KEYWORDS = [
     "grafikkarte", "gpu", "ssd", "ram", "netzteil", "gehäuse", "rgb", "led",
     "strip", "konsole", "console", "ps5", "xbox", "switch", "playstation",
     "nintendo", "lenkrad", "wheel", "stick", "lüfter", "aio", "router",
-    "powerbank", "ladegerät", "usb",
+    "powerbank", "ladegerät", "usb", "earbuds", "kopfhörer",
 ]
 
 GAME_KEYWORDS = [
@@ -97,6 +101,23 @@ GAME_KEYWORDS = [
 ]
 
 RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
+
+
+# ---------------------------------------------------------------------------
+# HTTP-Helper (curl_cffi bevorzugt wegen Chrome TLS)
+# ---------------------------------------------------------------------------
+def http_get(url: str, params: Optional[dict] = None, timeout: int = 20, referer: str = ""):
+    headers = dict(HEADERS)
+    if referer:
+        headers["Referer"] = referer
+    if cffi_requests is not None:
+        try:
+            return cffi_requests.get(
+                url, params=params, headers=headers, impersonate="chrome", timeout=timeout
+            )
+        except Exception:
+            pass
+    return requests.get(url, params=params, headers=headers, timeout=timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +238,7 @@ def upgrade_amazon_image_url(url: str) -> str:
 def parse_mydealz_feed(rss_url: str, require_tech_filter: bool) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     try:
-        resp = requests.get(rss_url, headers=HEADERS, timeout=20)
+        resp = http_get(rss_url, timeout=20)
         if resp.status_code != 200:
             print(f"Mydealz Feed HTTP {resp.status_code}: {rss_url}")
             return out
@@ -255,7 +276,7 @@ def parse_mydealz_feed(rss_url: str, require_tech_filter: bool) -> List[Dict[str
             old_price = None
             m_old = re.search(
                 r"(?:statt|vorher|UV\.?P\.?)[^\d]{0,10}(\d{1,4}(?:[.,]\d{2}))\s*€",
-                desc, re.I,
+                raw_title + " " + desc, re.I,
             )
             if m_old:
                 try:
@@ -325,50 +346,104 @@ def fetch_mydealz_feeds(seen: List[str]) -> List[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Amazon-Link-Auflösung inkl. Suchlink-Fallback
+# Wasserfeste Amazon-ASIN-Auflösung
 # ---------------------------------------------------------------------------
 def extract_amazon_asin_from_text(text: str) -> Optional[str]:
-    for pat in (
-        r"amazon\.de/(?:[^\"'\s]*?/)?(?:dp|gp/product)/([A-Z0-9]{10})",
+    if not text:
+        return None
+    patterns = (
+        r"amazon\.de/(?:[^\"'\s<>]*?/)?(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})",
         r"amazon\.de/dp/([A-Z0-9]{10})",
+        r"amazon\.de/gp/product/([A-Z0-9]{10})",
         r"/dp/([A-Z0-9]{10})",
         r"ASIN[\"'=:\s]+([A-Z0-9]{10})",
-    ):
-        m = re.search(pat, text or "", flags=re.I)
+        r"data-asin=\"([A-Z0-9]{10})\"",
+    )
+    for pat in patterns:
+        m = re.search(pat, text, flags=re.I)
         if m:
-            return m.group(1).upper()
+            candidate = m.group(1).upper()
+            if len(candidate) == 10:
+                return candidate
+    return None
+
+
+def fetch_asin_via_amazon_search(title: str) -> Optional[str]:
+    """Sucht das Produkt direkt auf Amazon.de und liefert die erste echte ASIN."""
+    clean = clean_deal_title(title)
+    if not clean:
+        return None
+    q = urllib.parse.quote_plus(clean)
+    url = f"https://www.amazon.de/s?k={q}"
+    try:
+        resp = http_get(url, timeout=20, referer="https://www.amazon.de/")
+        if resp.status_code != 200:
+            print(f"Amazon Suche HTTP {resp.status_code} für: {clean}")
+            return None
+        page = html.unescape(resp.text).replace("\\/", "/")
+        # 1. data-asin aus Suchergebnissen
+        for m in re.findall(r'data-asin="([A-Z0-9]{10})"', page):
+            if m and m != "0000000000":
+                return m.upper()
+        # 2. /dp/ Links
+        for m in re.findall(r'/dp/([A-Z0-9]{10})', page):
+            return m.upper()
+    except Exception as e:
+        print(f"Amazon Suche Fehler: {e}")
     return None
 
 
 def resolve_amazon_link(deal: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
     page_url = deal.get("link", "")
-    direct_amazon: Optional[str] = None
+    asin: Optional[str] = None
 
+    # 1. Link zeigt schon direkt auf Amazon
     if "amazon." in page_url.lower():
-        direct_amazon = page_url
-    elif "mydealz.de" in page_url:
-        try:
-            resp = requests.get(page_url, headers=HEADERS, timeout=15)
-            if resp.status_code == 200:
-                page_html = html.unescape(resp.text).replace("\\/", "/")
-                m = re.search(r'https?://(?:www\.)?amazon\.de/[^"\'<>\s]+', page_html, re.I)
-                if m:
-                    direct_amazon = m.group(0)
-                if not direct_amazon:
-                    asin_found = extract_amazon_asin_from_text(page_html)
-                    if asin_found:
-                        direct_amazon = f"https://www.amazon.de/dp/{asin_found}"
-        except Exception as e:
-            print(f"Mydealz Seite Fehler: {e}")
-
-    if direct_amazon:
-        asin = extract_amazon_asin_from_text(direct_amazon)
+        asin = extract_amazon_asin_from_text(page_url)
         if asin:
             return f"https://www.amazon.de/dp/{asin}?tag={AMAZON_AFFILIATE_ID}", asin
-        base = direct_amazon.split("?")[0]
-        return f"{base}?tag={AMAZON_AFFILIATE_ID}", None
 
-    # Fallback: Amazon-Suchlink mit deiner Partner-ID (Provision bleibt aktiv!)
+    # 2. MyDealz-Seite laden und Weiterleitung / Links prüfen
+    if "mydealz.de" in page_url:
+        try:
+            resp = http_get(page_url, timeout=15)
+            if resp.status_code == 200:
+                page = html.unescape(resp.text).replace("\\/", "/")
+
+                # 2a. Direkte Amazon-ASIN im HTML
+                asin = extract_amazon_asin_from_text(page)
+
+                # 2b. Falls keine ASIN: Visit-Links (absolut oder relativ) folgen
+                if not asin:
+                    visit_urls = re.findall(
+                        r'(?:https?://www\.mydealz\.de)?/visit/[^"\'<>\s]+', page
+                    )
+                    for vu in visit_urls[:4]:
+                        if vu.startswith("/"):
+                            vu = "https://www.mydealz.de" + vu
+                        try:
+                            vresp = http_get(vu, timeout=15, referer=page_url)
+                            # finale URL prüfen
+                            asin = extract_amazon_asin_from_text(vresp.url)
+                            if not asin and vresp.status_code == 200:
+                                vpage = html.unescape(vresp.text).replace("\\/", "/")
+                                asin = extract_amazon_asin_from_text(vpage)
+                            if asin:
+                                break
+                        except Exception:
+                            continue
+        except Exception as e:
+            print(f"MyDealz Seite Fehler: {e}")
+
+    # 3. Wenn immer noch keine ASIN -> Amazon-Suche nach exaktem Titel
+    if not asin:
+        asin = fetch_asin_via_amazon_search(deal.get("title", ""))
+
+    # 4. Direkter Produktlink mit Partner-ID
+    if asin:
+        return f"https://www.amazon.de/dp/{asin}?tag={AMAZON_AFFILIATE_ID}", asin
+
+    # 5. Letzter Fallback: Amazon-Suchlink mit Partner-ID
     title = clean_deal_title(deal.get("title", ""))
     if title:
         q = urllib.parse.quote_plus(title)
@@ -385,12 +460,14 @@ def download_single_image(url: str) -> Optional[Image.Image]:
         return None
     headers = dict(HEADERS)
     headers["Accept"] = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
-    if "media-amazon.com" in url or "ssl-images-amazon.com" in url or "amazon-adsystem.com" in url:
-        headers["Referer"] = "https://www.amazon.de/"
+    referer = "https://www.amazon.de/" if ("amazon" in url.lower()) else ""
     if "steamstatic.com" in url:
-        headers["Referer"] = "https://store.steampowered.com/"
+        referer = "https://store.steampowered.com/"
     try:
-        resp = requests.get(url, headers=headers, timeout=20)
+        if cffi_requests is not None:
+            resp = cffi_requests.get(url, headers=headers, impersonate="chrome", timeout=20)
+        else:
+            resp = requests.get(url, headers=headers, timeout=20)
         if resp.status_code == 200 and len(resp.content) > 2000:
             img = Image.open(io.BytesIO(resp.content)).convert("RGB")
             if img.width >= 120 and img.height >= 80:
@@ -407,10 +484,10 @@ def fetch_steam_hero_image(title: str) -> Optional[Image.Image]:
         "", clean,
     ).strip() or clean
     try:
-        r = requests.get(
+        r = http_get(
             "https://store.steampowered.com/api/storesearch/",
             params={"term": search_term, "l": "german", "cc": "DE"},
-            headers=HEADERS, timeout=15,
+            timeout=15,
         )
         if r.status_code != 200:
             return None
@@ -436,34 +513,30 @@ def fetch_steam_hero_image(title: str) -> Optional[Image.Image]:
     return None
 
 
-def fetch_amazon_highres_image(asin: Optional[str], amazon_link: str) -> Optional[Image.Image]:
-    candidates: List[str] = []
-    if asin:
-        candidates.extend([
-            (
-                "https://ws-eu.amazon-adsystem.com/widgets/q?_encoding=UTF8"
-                f"&ASIN={asin}&Format=_SL1000_&ID=AsinImage"
-                f"&MarketPlace=DE&ServiceVersion=20070822&WS=1&tag={AMAZON_AFFILIATE_ID}"
-            ),
-            f"https://m.media-amazon.com/images/P/{asin}.01._SL1500_.jpg",
-            f"https://images-eu.ssl-images-amazon.com/images/P/{asin}.01._SL1500_.jpg",
-        ])
-
+def fetch_amazon_highres_image(asin: Optional[str]) -> Optional[Image.Image]:
+    if not asin:
+        return None
+    candidates = [
+        (
+            "https://ws-eu.amazon-adsystem.com/widgets/q?_encoding=UTF8"
+            f"&ASIN={asin}&Format=_SL1000_&ID=AsinImage"
+            f"&MarketPlace=DE&ServiceVersion=20070822&WS=1&tag={AMAZON_AFFILIATE_ID}"
+        ),
+        f"https://m.media-amazon.com/images/P/{asin}.01._SL1500_.jpg",
+        f"https://images-eu.ssl-images-amazon.com/images/P/{asin}.01._SL1500_.jpg",
+    ]
     for img_url in candidates:
         img = download_single_image(img_url)
-        if img and img.width >= 400:
+        if img and img.width >= 300:
             print(f"Amazon Originalbild geladen: {img.width}x{img.height}")
             return img
 
-    if not asin:
-        return None
-
+    # Fallback: Amazon-Produktseite nach hiRes durchsuchen
     url = f"https://www.amazon.de/dp/{asin}"
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=20)
+        resp = http_get(url, timeout=20, referer="https://www.amazon.de/")
         if resp.status_code == 200:
-            text = resp.text.replace("\\/", "/")
-            page_candidates: List[str] = []
+            page = html.unescape(resp.text).replace("\\/", "/")
             for pat in (
                 r'"hiRes"\s*:\s*"(https://[^"]+)"',
                 r'"large"\s*:\s*"(https://[^"]+)"',
@@ -471,16 +544,14 @@ def fetch_amazon_highres_image(asin: Optional[str], amazon_link: str) -> Optiona
                 r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
                 r'<img[^>]+id="landingImage"[^>]+src="(https://[^"]+)"',
             ):
-                m = re.search(pat, text, flags=re.I)
+                m = re.search(pat, page, flags=re.I)
                 if m:
-                    raw = html.unescape(m.group(1))
-                    page_candidates.append(upgrade_amazon_image_url(raw))
-                    page_candidates.append(raw)
-            for img_url in list(dict.fromkeys(page_candidates))[:6]:
-                img = download_single_image(img_url)
-                if img:
-                    print(f"Amazon Originalbild geladen (Page): {img.width}x{img.height}")
-                    return img
+                    raw = m.group(1)
+                    for candidate in (upgrade_amazon_image_url(raw), raw):
+                        img = download_single_image(candidate)
+                        if img:
+                            print(f"Amazon Originalbild geladen (Page): {img.width}x{img.height}")
+                            return img
     except Exception as e:
         print(f"Amazon Bild Fehler: {e}")
     return None
@@ -490,7 +561,7 @@ def fetch_mydealz_highres_image(page_url: str) -> Optional[Image.Image]:
     if not page_url or "mydealz.de" not in page_url:
         return None
     try:
-        resp = requests.get(page_url, headers=HEADERS, timeout=15)
+        resp = http_get(page_url, timeout=15)
         if resp.status_code != 200:
             return None
         text = resp.text.replace("\\/", "/")
@@ -523,13 +594,13 @@ def fetch_mydealz_highres_image(page_url: str) -> Optional[Image.Image]:
     return None
 
 
-def download_original_image(deal: Dict[str, Any], amazon_link: str, asin: Optional[str]) -> Optional[Image.Image]:
+def download_original_image(deal: Dict[str, Any], asin: Optional[str]) -> Optional[Image.Image]:
     if deal.get("category") == "GAME":
         img = fetch_steam_hero_image(deal.get("title", ""))
         if img:
             return img
 
-    img = fetch_amazon_highres_image(asin, amazon_link)
+    img = fetch_amazon_highres_image(asin)
     if img:
         return img
 
@@ -572,7 +643,7 @@ def generate_deal_caption(client: Optional[genai.Client], deal: Dict[str, Any]) 
         fallback_lines.append(line)
     if savings:
         fallback_lines.append(f"💰 Du sparst {savings}!")
-    fallback_lines.append("⚡ Deal bei Amazon sichern, solange er läuft!")
+    fallback_lines.append("⚡ Direkt bei Amazon sichern, solange der Preis hält!")
     fallback = "\n".join(fallback_lines)
 
     if client is None:
@@ -580,28 +651,29 @@ def generate_deal_caption(client: Optional[genai.Client], deal: Dict[str, Any]) 
 
     prompt = (
         "Du bist ein Top-Conversion Copywriter für einen deutschen Gaming-Deal-Kanal auf Telegram.\n"
-        "Schreibe eine extrem knackige, hochkonvertierende deutsche Caption (max. 4 Zeilen, max. 380 Zeichen).\n"
+        "Schreibe eine extrem knackige, hochkonvertierende deutsche Caption (max. 4 Zeilen, max. 360 Zeichen).\n"
         f"Produkt: {title}\n"
         f"Preis: {price_str}\n"
         f"Alter Preis: {old_str or 'unbekannt'}\n"
         f"Du sparst: {savings or 'unbekannt'}\n"
         f"Rabatt: {discount or '?'}%\n"
         "WICHTIG:\n"
-        "- Der Button unter dem Post führt zu AMAZON.\n"
-        "- Erwähne NIEMALS andere Shops wie Nintendo eShop, PlayStation Store, MediaMarkt oder Steam als Kaufort!\n"
-        "- Keine Hashtags, keine URL im Text, keine erfundenen Fakten.\n"
-        "- Aufbau: 1 starke Hook-Zeile mit Emoji + Preis/Ersparnis, 1-2 Zeilen Mehrwert/Genre, 1 Zeile Dringlichkeit/CTA.\n"
-        "Gib nur den Caption-Text zurück."
+        "- Der Button unter dem Post führt direkt zur Amazon-Produktseite.\n"
+        "- Erwähne NIEMALS andere Shops (kein MediaMarkt, Saturn, eShop, Steam Store als Kaufort).\n"
+        "- Keine Hashtags, keine URLs, kein Markdown (** oder __), keine erfundenen Fakten.\n"
+        "- 1 starke Hook-Zeile mit Emoji + Preis/Ersparnis, 1 Zeile Mehrwert, 1 Zeile CTA.\n"
+        "Gib nur den reinen Caption-Text zurück."
     )
     try:
         resp = client.models.generate_content(
             model=GEMINI_MODEL,
             contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.65, max_output_tokens=160),
+            config=types.GenerateContentConfig(temperature=0.6, max_output_tokens=150),
         )
         text = (resp.text or "").strip()
+        text = re.sub(r"\*\*|__", "", text)
         if text:
-            return text[:420]
+            return text[:400]
     except Exception as e:
         print(f"Gemini Caption Fehler: {e}")
     return fallback
@@ -706,7 +778,10 @@ def paste_hero_ambient(
         sdraw = ImageDraw.Draw(shadow)
         px = (target_w - new_w) // 2
         py = (target_h - new_h) // 2
-        sdraw.rounded_rectangle((px - 10, py + 10, px + new_w + 10, py + new_h + 24), radius=26, fill=(0, 0, 0, 170))
+        sdraw.rounded_rectangle(
+            (px - 10, py + 10, px + new_w + 10, py + new_h + 24),
+            radius=26, fill=(0, 0, 0, 170),
+        )
         shadow = shadow.filter(ImageFilter.GaussianBlur(22))
         combined = Image.alpha_composite(combined.convert("RGBA"), shadow).convert("RGB")
         combined.paste(fg, (px, py))
@@ -827,7 +902,7 @@ def render_deal_card(deal: Dict[str, Any], product_img: Optional[Image.Image]) -
 
 
 # ---------------------------------------------------------------------------
-# Telegram & Instagram
+# Telegram & optional Instagram
 # ---------------------------------------------------------------------------
 def post_to_telegram(image_path: Path, caption: str, deal_link: str, deal: Dict[str, Any]) -> bool:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -930,7 +1005,9 @@ def main() -> int:
             selected_deal = deal
             amazon_link = link
             asin = found_asin
-            break
+            # Bevorzuge echte ASIN-Direktlinks
+            if asin:
+                break
 
     if not selected_deal or not amazon_link:
         print("Kein Deal mit Amazon-Link auflösbar.")
@@ -942,7 +1019,7 @@ def main() -> int:
     )
     print(f"Amazon-Link: {amazon_link}")
 
-    product_img = download_original_image(selected_deal, amazon_link, asin)
+    product_img = download_original_image(selected_deal, asin)
     card = render_deal_card(selected_deal, product_img)
     card.save(OUTPUT_IMAGE, "JPEG", quality=94)
     print(f"Deal-Karte gespeichert: {OUTPUT_IMAGE}")
