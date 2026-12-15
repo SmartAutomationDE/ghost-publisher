@@ -2,15 +2,20 @@ name: Gaming Deal Bot
 
 on:
   schedule:
-    - cron: "*/45 * * * *"   # alle 45 Minuten
-  workflow_dispatch:          # manueller Start über GitHub-UI
+    - cron: "*/20 * * * *"   # alle 20 Minuten starten
+  workflow_dispatch:          # manueller Start
 
 permissions:
-  contents: write             # nötig, um seen_deals.json zurück ins Repo zu committen
+  contents: write
+
+concurrency:
+  group: gaming-deal-bot
+  cancel-in-progress: false
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout code
@@ -32,10 +37,7 @@ jobs:
           AMAZON_AFFILIATE_ID: ${{ secrets.AMAZON_AFFILIATE_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          # INSTAGRAM_SESSION_ID bewusst NICHT gesetzt ->
-          # Bot überspringt Instagram automatisch, postet nur Telegram.
-          # Später aktivieren: Zeile unten einkommentieren
-          # INSTAGRAM_SESSION_ID: ${{ secrets.INSTAGRAM_SESSION_ID }}
+          # INSTAGRAM_SESSION_ID bewusst NICHT gesetzt -> nur Telegram
         run: python gaming_deal_bot.py
 
       - name: Persist seen_deals.json
