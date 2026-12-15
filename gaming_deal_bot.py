@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Gaming Deals DE - Production Direct-ASIN Edition
-- Awin/MyDealz -> direkte Amazon ASIN Auflösung
-- Live Amazon-Preis wird auf Karte/Caption/Button übernommen
-- Harte Gaming-Allowlist + Blacklist (keine Outdoor-/Haushaltswaren)
-- Kein Suchlink-Fallback, nur /dp/ASIN?tag=...
+Gaming Deals DE - V3 Production Edition
+- Ignoriert alte vergiftete seen_deals.json (Prefix mdv3_)
+- Funktionierende MyDealz-Feeds (gaming, computer, elektronik, multimedia)
+- Breite Tech-/Gaming-Keywords, harte Blacklist (keine Camping-/Küchenwaren)
+- Direkte Amazon-ASIN (/dp/ASIN?tag=...) inkl. Awin-ued-Auflösung
+- Live-Amazon-Preis wird übernommen; bei >15% Abweichung verworfen
+- Temporäre Amazon-Fehler (503/Captcha) blockieren Deals nicht dauerhaft
 Dependencies: requests, Pillow, google-genai, instagrapi, curl_cffi
 """
 
@@ -50,7 +52,8 @@ SEEN_FILE = Path("seen_deals.json")
 OUTPUT_IMAGE = Path("gaming_deal_card.jpg")
 CHANNEL_HANDLE = "@Gaming_Deals_DE"
 MAX_FEEDS_WORKERS = 6
-MAX_CANDIDATES_PER_RUN = 10
+MAX_CANDIDATES_PER_RUN = 12
+SEEN_PREFIX = "mdv3_"
 
 HEADERS = {
     "User-Agent": (
@@ -62,28 +65,38 @@ HEADERS = {
     "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
 }
 
+# Funktionierende Feeds (neueste-deals war 404)
 MYDEALZ_FEEDS = [
     ("https://www.mydealz.de/rss/gruppe/gaming", False),
-    ("https://www.mydealz.de/rss/neueste-deals", True),
     ("https://www.mydealz.de/rss/gruppe/computer", True),
     ("https://www.mydealz.de/rss/gruppe/elektronik", True),
+    ("https://www.mydealz.de/rss/gruppe/multimedia", True),
 ]
 
-# Starke Positiv-Begriffe für Gaming/PC/Konsole
+# Breite Tech-/Gaming-Begriffe (auch ohne "Gaming"-Präfix)
 STRONG_TECH_KEYWORDS = [
-    "gaming", "controller", "gamepad", "headset", "gaming maus", "gaming mouse",
-    "gaming tastatur", "gaming keyboard", "gaming monitor", "mauspad", "mousepad",
-    "mikrofon", "microphone", "webcam", "capture card", "docking station",
-    "ladestation", "gaming stuhl", "gaming chair", "gaming tisch", "gaming desk",
-    "gaming pc", "grafikkarte", "gpu", "nvme", "ssd", "ram", "netzteil",
-    "gehäuse", "rgb", "rgb strip", "konsole", "console", "ps5", "ps4",
-    "playstation", "xbox", "nintendo switch", "lenkrad", "racing wheel",
-    "joystick", "lüfter", "aio", "router", "powerbank", "ladegerät",
-    "steam key", "dlc", "remaster", "trilogy", "bundle", "edition", "laptop",
-    "bluetooth kopfhörer", "tws", "earbuds", "in-ear", "over-ear",
+    "gaming", "controller", "gamepad", "headset", "kopfhörer", "headphone",
+    "maus", "mouse", "tastatur", "keyboard", "monitor", "bildschirm",
+    "mauspad", "mousepad", "mikrofon", "microphone", "webcam", "capture",
+    "docking", "dock", "ladestation", "stuhl", "chair", "tisch", "desk",
+    "gaming pc", "grafikkarte", "gpu", "cpu", "prozessor", "mainboard",
+    "ssd", "nvme", "festplatte", "hdd", "ram", "arbeitsspeicher", "netzteil",
+    "gehäuse", "rgb", "led strip", "konsole", "console", "ps5", "ps4",
+    "playstation", "xbox", "nintendo", "switch", "lenkrad", "racing wheel",
+    "joystick", "lüfter", "wasserkühlung", "aio", "router", "wlan", "mesh",
+    "repeater", "powerbank", "ladegerät", "usb-c", "usb c", "hub",
+    "laptop", "notebook", "pc", "tablet", "smartphone", "handy", "tv",
+    "fernseher", "beamer", "soundbar", "lautsprecher", "speaker",
+    "earbuds", "tws", "in-ear", "over-ear", "bluetooth",
+    "logitech", "razer", "steelseries", "corsair", "hyperx", "kingston",
+    "crucial", "sandisk", "seagate", "asus", "msi", "gigabyte", "zotac",
+    "be quiet", "bequiet", "arctic", "noctua", "nzxt", "cooler master",
+    "lian li", "thermaltake", "elgato", "anker", "baseus", "ugreen",
+    "samsung", "philips hue", "smart home", "steam key", "dlc", "remaster",
+    "trilogy", "bundle", "edition",
 ]
 
-# Harte Blacklist – sofort raus
+# Harte Blacklist – fliegt sofort raus
 BLOCK_KEYWORDS = [
     "stirnlampe", "kopflampe", "taschenlampe", "camping", "outdoor", "wander",
     "fahrrad", "bike", "bikelicht", "scooter", "angel", "sportlampe", "küche",
@@ -95,19 +108,6 @@ BLOCK_KEYWORDS = [
     "haustier", "tier", "hund", "katze", "fitness", "yoga", "hantel",
     "trinkflasche", "rucksack", "reise", "koffer", "regenschirm", "schmuck",
     "brille", "sonnenbrille", "auto", "kfz", "motorrad", "wohnwagen",
-]
-
-ACCESSORY_KEYWORDS = [
-    "controller", "gamepad", "headset", "kopfhörer", "headphone", "maus",
-    "mouse", "tastatur", "keyboard", "monitor", "bildschirm", "mauspad",
-    "mousepad", "mikrofon", "microphone", "webcam", "capture", "docking",
-    "dock", "ladestation", "stuhl", "chair", "tisch", "desk", "zubehör",
-    "tasche", "hülle", "case", "skin", "kabel", "hub", "soundbar",
-    "lautsprecher", "speaker", "ring light", "halterung", "arm", "gaming pc",
-    "grafikkarte", "gpu", "ssd", "ram", "netzteil", "gehäuse", "rgb", "led",
-    "strip", "konsole", "console", "ps5", "xbox", "switch", "playstation",
-    "nintendo", "lenkrad", "wheel", "stick", "lüfter", "aio", "router",
-    "powerbank", "ladegerät", "usb", "earbuds",
 ]
 
 GAME_KEYWORDS = [
@@ -136,22 +136,20 @@ def http_get(
     if cffi_requests is not None:
         try:
             return cffi_requests.get(
-                url,
-                params=params,
-                headers=headers,
-                impersonate=impersonate,
-                timeout=timeout,
+                url, params=params, headers=headers,
+                impersonate=impersonate, timeout=timeout,
                 allow_redirects=allow_redirects,
             )
         except Exception:
             pass
     return requests.get(
-        url, params=params, headers=headers, timeout=timeout, allow_redirects=allow_redirects
+        url, params=params, headers=headers, timeout=timeout,
+        allow_redirects=allow_redirects,
     )
 
 
 # ---------------------------------------------------------------------------
-# Persistenz
+# Persistenz (nur mdv3_ IDs zählen -> alte vergiftete Einträge ignoriert)
 # ---------------------------------------------------------------------------
 def stable_hash(text: str) -> str:
     return hashlib.md5(text.encode("utf-8", errors="ignore")).hexdigest()[:14]
@@ -162,7 +160,8 @@ def load_seen() -> List[str]:
         try:
             data = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
             if isinstance(data, list):
-                return data
+                # Nur neue IDs akzeptieren; alte md_... verwerfen
+                return [x for x in data if isinstance(x, str) and x.startswith(SEEN_PREFIX)]
         except Exception:
             pass
     return []
@@ -240,12 +239,13 @@ def clean_deal_title(title: str) -> str:
     return t if len(t) >= 3 else (title or "").strip()[:80]
 
 
-def is_relevant_gaming_deal(title: str, desc: str) -> bool:
+def is_relevant_gaming_deal(title: str, desc: str, strict_tech: bool) -> bool:
     text = f"{title} {desc}".lower()
     if any(bad in text for bad in BLOCK_KEYWORDS):
         return False
-    if not any(kw in text for kw in STRONG_TECH_KEYWORDS):
-        return False
+    if strict_tech:
+        if not any(kw in text for kw in STRONG_TECH_KEYWORDS):
+            return False
     return True
 
 
@@ -287,12 +287,8 @@ def parse_mydealz_feed(rss_url: str, require_tech_filter: bool) -> List[Dict[str
             desc = item.findtext("description") or ""
             guid = (item.findtext("guid") or link or raw_title).strip()
 
-            if not is_relevant_gaming_deal(raw_title, desc):
+            if not is_relevant_gaming_deal(raw_title, desc, require_tech_filter):
                 continue
-            if require_tech_filter:
-                combined_low = f"{raw_title} {desc}".lower()
-                if not any(kw in combined_low for kw in STRONG_TECH_KEYWORDS):
-                    continue
 
             title_clean = clean_deal_title(raw_title)
             if not title_clean or len(title_clean) < 3:
@@ -337,7 +333,7 @@ def parse_mydealz_feed(rss_url: str, require_tech_filter: bool) -> List[Dict[str
 
             category = classify_deal(raw_title, desc)
             out.append({
-                "id": f"md_{stable_hash(guid)}",
+                "id": f"{SEEN_PREFIX}{stable_hash(guid)}",
                 "title": title_clean,
                 "category": category,
                 "price": price,
@@ -407,7 +403,6 @@ def extract_amazon_asin_from_text(text: str) -> Optional[str]:
 
 
 def extract_awin_ued_targets(page_html: str) -> List[str]:
-    """Sucht awin1.com/cread.php?...&ued=... und dekodiert die Ziel-URLs."""
     targets = []
     for m in re.findall(r"ued=([^&\"'\s<>]+)", page_html or "", flags=re.I):
         try:
@@ -482,7 +477,10 @@ def parse_amazon_price(page_html: str) -> Optional[float]:
     return None
 
 
-def verify_amazon_asin(asin: str) -> Tuple[bool, Optional[float]]:
+def verify_amazon_asin(asin: str) -> Tuple[str, Optional[float]]:
+    """
+    Rückgabe: ("ok", preis), ("temp_error", None), ("expired", None)
+    """
     url = f"https://www.amazon.de/dp/{asin}?language=de_DE"
     headers = dict(HEADERS)
     headers["Accept-Language"] = "de-DE,de;q=0.9"
@@ -494,18 +492,23 @@ def verify_amazon_asin(asin: str) -> Tuple[bool, Optional[float]]:
         else:
             resp = requests.get(url, headers=headers, timeout=20)
         print(f"Amazon Verify HTTP {resp.status_code} für ASIN {asin}")
+        if resp.status_code in (404, 410):
+            return "expired", None
         if resp.status_code != 200:
-            return False, None
+            return "temp_error", None
         page = resp.text.replace("\\/", "/")
-        if "captcha" in page.lower() or "robot check" in page.lower():
-            print("Amazon Captcha erkannt – ASIN nicht bestätigt.")
-            return False, None
+        low = page.lower()
+        if "captcha" in low or "robot check" in low:
+            print("Amazon Captcha erkannt -> temp_error.")
+            return "temp_error", None
+        if "derzeit nicht verfügbar" in low and parse_amazon_price(page) is None:
+            return "expired", None
         price = parse_amazon_price(page)
         print(f"Amazon aktueller Preis für {asin}: {price}")
-        return True, price
+        return "ok", price
     except Exception as e:
         print(f"Amazon Verify Fehler: {e}")
-        return False, None
+        return "temp_error", None
 
 
 def resolve_amazon_asin(deal: Dict[str, Any]) -> Tuple[Optional[str], bool]:
@@ -563,36 +566,47 @@ def resolve_amazon_asin(deal: Dict[str, Any]) -> Tuple[Optional[str], bool]:
     return None, False
 
 
-def validate_deal_on_amazon(deal: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+def validate_deal_on_amazon(deal: Dict[str, Any]) -> Tuple[str, Optional[str], Optional[str]]:
+    """
+    Rückgabe: (status, amazon_link, asin)
+    status: "ok", "expired", "not_amazon", "temp_error"
+    """
     asin, from_direct = resolve_amazon_asin(deal)
     if not asin:
-        print("Kein ASIN gefunden -> Deal verworfen.")
-        return None, None
+        print("Kein ASIN gefunden -> not_amazon.")
+        return "not_amazon", None, None
 
-    exists, amz_price = verify_amazon_asin(asin)
-    if not exists:
-        print(f"ASIN {asin} nicht bestätigt -> verworfen.")
-        return None, None
+    status, amz_price = verify_amazon_asin(asin)
+    if status == "temp_error":
+        print("Amazon temporär nicht erreichbar -> wird nicht als gesehen markiert.")
+        return "temp_error", None, None
+    if status == "expired":
+        print(f"ASIN {asin} existiert nicht mehr -> expired.")
+        return "expired", None, None
 
     my_price = deal.get("price")
-    if my_price and amz_price:
+    if my_price and amz_price is not None:
         if amz_price > my_price * 1.15:
             print(
                 f"Preis-Check fehlgeschlagen: MyDealz {my_price} € vs. Amazon {amz_price} € "
-                "-> Deal abgelaufen, verworfen."
+                "-> abgelaufen, verworfen."
             )
-            return None, None
-        # Kartenpreis auf echten Amazon-Preis synchronisieren
+            return "expired", None, None
         old_price = deal.get("old_price")
         deal["price"] = amz_price
         if old_price and old_price > amz_price:
             deal["discount"] = int(round((1 - amz_price / old_price) * 100))
         print(f"Preis-Check OK -> Kartenpreis auf Amazon-Preis {amz_price} € gesetzt.")
-    elif not amz_price:
-        print("Kein Amazon-Preis erkennbar -> verworfen.")
-        return None, None
+    elif amz_price is None:
+        # ASIN existiert (HTTP 200), aber kein Preis erkennbar:
+        # Nur bei direktem Amazon-Link durchlassen (mit MyDealz-Preis)
+        if from_direct and my_price:
+            print("Amazon-Preis nicht lesbar, aber Direktlink -> nutze MyDealz-Preis.")
+        else:
+            print("Kein Amazon-Preis bestätigt -> temp_error.")
+            return "temp_error", None, None
 
-    return f"https://www.amazon.de/dp/{asin}?tag={AMAZON_AFFILIATE_ID}", asin
+    return "ok", f"https://www.amazon.de/dp/{asin}?tag={AMAZON_AFFILIATE_ID}", asin
 
 
 # ---------------------------------------------------------------------------
@@ -1140,17 +1154,31 @@ def main() -> int:
     random.shuffle(pool)
 
     checked = 0
+    temp_errors = 0
+
     for deal in pool:
         if checked >= MAX_CANDIDATES_PER_RUN:
+            break
+        if temp_errors >= 3:
+            print("3 temporäre Amazon-Fehler -> breche für diesen Lauf ab (nichts als gesehen markiert).")
             break
         checked += 1
 
         print(f"Prüfe Kandidat: {deal['title']} ({deal.get('price')} €)")
-        amazon_link, asin = validate_deal_on_amazon(deal)
+        status, amazon_link, asin = validate_deal_on_amazon(deal)
 
-        if not amazon_link or not asin:
-            print("-> Verworfen, nächster Kandidat.")
+        if status == "temp_error":
+            temp_errors += 1
+            print("-> Temporärer Fehler, nicht als gesehen markiert.")
+            continue
+
+        if status in ("expired", "not_amazon"):
+            print(f"-> {status}, wird als gesehen markiert.")
             seen.append(deal["id"])
+            continue
+
+        if status != "ok" or not amazon_link or not asin:
+            print("-> Unbekannter Status, überspringe.")
             continue
 
         print(f"VALIDIERT: {deal['title']} | ASIN={asin} | Link={amazon_link} | Preis={deal.get('price')} €")
@@ -1180,10 +1208,10 @@ def main() -> int:
             print("Deal erfolgreich gepostet und als gesehen markiert.")
             return 0
 
-        print("Telegram-Post fehlgeschlagen, versuche nächsten Kandidaten.")
+        print("Post fehlgeschlagen, versuche nächsten Kandidaten.")
 
     save_seen(seen)
-    print("Kein valider Deal in diesem Lauf gefunden (alle Kandidaten verworfen).")
+    print("Lauf beendet ohne Post (alle Kandidaten verworfen oder temporär blockiert).")
     return 0
 
 
