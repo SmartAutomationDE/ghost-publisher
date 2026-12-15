@@ -1,9 +1,7 @@
 name: Gaming Deal Bot
 
 on:
-  schedule:
-    - cron: "*/20 * * * *"   # alle 20 Minuten starten
-  workflow_dispatch:          # manueller Start
+  workflow_dispatch:          # Wird von cron-job.org alle 2-3 Minuten aufgerufen
 
 permissions:
   contents: write
@@ -15,7 +13,7 @@ concurrency:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 5
 
     steps:
       - name: Checkout code
@@ -37,7 +35,7 @@ jobs:
           AMAZON_AFFILIATE_ID: ${{ secrets.AMAZON_AFFILIATE_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          # INSTAGRAM_SESSION_ID bewusst NICHT gesetzt -> nur Telegram
+          # INSTAGRAM_SESSION_ID bewusst nicht gesetzt -> nur Telegram
         run: python gaming_deal_bot.py
 
       - name: Persist seen_deals.json
