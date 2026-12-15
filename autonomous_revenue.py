@@ -224,13 +224,9 @@ def build_flux_prompt_gemini(
 
 
 # ---------------------------------------------------------------------------
-# Step 3b: Qualitätsprüfung für KI-Bilder (verhindert leere/verschwommene Szene)
+# Step 3b: Qualitätsprüfung + Wasserzeichen-Entfernung
 # ---------------------------------------------------------------------------
 def is_usable_product_image(img: Image.Image) -> bool:
-    """
-    Grobe Prüfung: Das Bild muss ausreichend Kontrast/Details in der Mitte haben,
-    damit keine leere, stark verschwommene Hintergrundszene gepostet wird.
-    """
     try:
         gray = img.convert("L")
         w, h = gray.size
@@ -239,7 +235,6 @@ def is_usable_product_image(img: Image.Image) -> bool:
         stddev = stat.stddev[0]
         mean = stat.mean[0]
         print(f"Bildprüfung: mean={mean:.1f}, stddev={stddev:.1f}")
-        # Zu dunkel/leer oder komplett verwaschen -> unbrauchbar
         if mean < 15:
             print("Bildprüfung: Bild ist fast schwarz -> unbrauchbar.")
             return False
@@ -250,6 +245,53 @@ def is_usable_product_image(img: Image.Image) -> bool:
     except Exception as e:
         print(f"Bildprüfung Fehler: {e}")
         return True
+
+
+def strip_pollinations_watermark(img: Image.Image) -> Image.Image:
+    """
+    Entfernt das 'pollinations.ai'-Wasserzeichen unten rechts zuverlässig:
+    1) Prüft, ob im unteren rechten Randbereich ein heller Schriftzug/Logo-Kontrast liegt.
+    2) Schneidet in dem Fall den unteren Randstreifen ab und skaliert sauber auf 1080x1080.
+    3) Zusätzlich wird die äußerste Ecke leicht abgedunkelt/überblendet, falls Reste bleiben.
+    """
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+
+    # Region unten rechts (ca. 28% Breite x 9% Höhe)
+    rw = max(40, int(w * 0.30))
+    rh = max(30, int(h * 0.10))
+    corner = rgb.crop((w - rw, h - rh, w, h))
+    gray = corner.convert("L")
+    stat = ImageStat.Stat(gray)
+    corner_mean = stat.mean[0]
+    corner_std = stat.stddev[0]
+    print(f"Pollinations-Eckprüfung: mean={corner_mean:.1f}, stddev={corner_std:.1f}")
+
+    # Wenn dort helle Schrift/Kontrast sichtbar ist -> unteren Streifen abschneiden
+    cropped = False
+    if corner_mean > 45 or corner_std > 22:
+        cut = max(36, int(h * 0.085))  # ca. 8.5% unten abschneiden
+        rgb = rgb.crop((0, 0, w, h - cut))
+        cropped = True
+        print(f"Pollinations-Wasserzeichen erkannt -> {cut}px unten abgeschnitten.")
+
+    # Immer quadratisch zuschneiden (zentriert) und auf 1080x1080 bringen
+    nw, nh = rgb.size
+    side = min(nw, nh)
+    left = (nw - side) // 2
+    top = (nh - side) // 2
+    rgb = rgb.crop((left, top, left + side, top + side))
+    if side != 1080:
+        rgb = rgb.resize((1080, 1080), Image.LANCZOS)
+
+    # Zusätzliche Sicherheit: untere rechte Ecke sanft abdunkeln/überblenden
+    overlay = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+    if cropped:
+        odraw.rectangle((820, 980, 1080, 1080), fill=(8, 10, 14, 170))
+    overlay = overlay.filter(ImageFilter.GaussianBlur(28))
+    rgb = Image.alpha_composite(rgb.convert("RGBA"), overlay).convert("RGB")
+    return rgb
 
 
 # ---------------------------------------------------------------------------
@@ -286,6 +328,8 @@ def generate_image_pollinations_flux(prompt: str) -> Optional[Image.Image]:
         if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image"):
             img = Image.open(io.BytesIO(resp.content)).convert("RGB")
             print("Pollinations FLUX Backup erfolgreich.")
+            # Wasserzeichen sofort entfernen
+            img = strip_pollinations_watermark(img)
             return img
         print(f"Pollinations FLUX Fehler: HTTP {resp.status_code}")
         return None
@@ -353,15 +397,10 @@ def _make_dark_rgb_background(size: int = 1080) -> Image.Image:
 
 
 def composite_real_product_on_dark_desk(product_image_bytes: bytes) -> Optional[Image.Image]:
-    """
-    Platziert das ECHTE Amazon-Produktfoto freigestellt & groß auf einen dunklen RGB-Desk.
-    100% passend zu Caption und Produkt.
-    """
     try:
         prod = Image.open(io.BytesIO(product_image_bytes)).convert("RGB")
         w, h = prod.size
 
-        # Produkt deutlich größer skalieren (Hero-Shot)
         max_dim = 820
         scale = min(max_dim / w, max_dim / h)
         if scale != 1:
@@ -374,7 +413,6 @@ def composite_real_product_on_dark_desk(product_image_bytes: bytes) -> Optional[
         px = (1080 - pw) // 2
         py = (1080 - ph) // 2
 
-        # Weicher Schatten unter dem Produkt
         shadow = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
         sdraw = ImageDraw.Draw(shadow)
         sdraw.rounded_rectangle(
@@ -387,7 +425,6 @@ def composite_real_product_on_dark_desk(product_image_bytes: bytes) -> Optional[
 
         canvas.alpha_composite(prod_rgba, (px, py))
 
-        # Dezente Vignette
         vignette = Image.new("L", (1080, 1080), 0)
         vdraw = ImageDraw.Draw(vignette)
         vdraw.ellipse((-180, -180, 1260, 1260), fill=255)
@@ -403,7 +440,7 @@ def composite_real_product_on_dark_desk(product_image_bytes: bytes) -> Optional[
 
 
 # ---------------------------------------------------------------------------
-# Step 3e: Strenger Pixabay-Fallback (nur passende Produktbilder, sonst Abbruch)
+# Step 3e: Strenger Pixabay-Fallback
 # ---------------------------------------------------------------------------
 def search_pixabay_product_strict(search_query: str) -> Optional[bytes]:
     if not PIXABAY_API_KEY:
@@ -561,15 +598,14 @@ def main() -> int:
         description = describe_product_image(client, product_image_bytes)
         print(f"Vision description: {description[:160]}...")
 
-    # --- Step 3: Bildgenerierung mit neuer Priorität ---
+    # --- Step 3: Bildgenerierung ---
     final_image: Optional[Image.Image] = None
 
     # PRIORITÄT 1: Echtes Amazon-Produktbild auf dunklen RGB-Desk komponieren
-    # (immer 100% passend zum Text, sobald ASIN/Bild gefunden wurde)
     if product_image_bytes is not None:
         final_image = composite_real_product_on_dark_desk(product_image_bytes)
 
-    # PRIORITÄT 2: KI-Bildgenerierung via HF FLUX
+    # PRIORITÄT 2: HuggingFace FLUX
     if final_image is None:
         flux_prompt = build_flux_prompt_gemini(
             client, product_name, search_query, niche, description
@@ -581,7 +617,7 @@ def main() -> int:
         elif candidate is not None:
             print("HF-Bild war unbrauchbar -> verwerfe es.")
 
-    # PRIORITÄT 3: Pollinations FLUX Backup
+    # PRIORITÄT 3: Pollinations FLUX Backup (inkl. Wasserzeichen-Entfernung)
     if final_image is None:
         flux_prompt = build_flux_prompt_gemini(
             client, product_name, search_query, niche, description
