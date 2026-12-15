@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Gaming Deals DE - V3 Production Edition
-- Ignoriert alte vergiftete seen_deals.json (Prefix mdv3_)
-- Funktionierende MyDealz-Feeds (gaming, computer, elektronik, multimedia)
-- Breite Tech-/Gaming-Keywords, harte Blacklist (keine Camping-/Küchenwaren)
-- Direkte Amazon-ASIN (/dp/ASIN?tag=...) inkl. Awin-ued-Auflösung
-- Live-Amazon-Preis wird übernommen; bei >15% Abweichung verworfen
-- Temporäre Amazon-Fehler (503/Captcha) blockieren Deals nicht dauerhaft
+Gaming Deals DE - V4 Zero-Block Edition
+- Kein direkter Amazon-Abruf mehr (kein 503 / Captcha)
+- MyDealz Gaming-RSS + CheapShark API (Steam-Deals, live)
+- ASIN via Awin/Visit/amzn.to + DuckDuckGo/Bing-Websuche
+- Bilder über Amazon-Partner-CDN (amazon-adsystem / media-amazon) + Steam Hero
+- Neues Seen-Prefix mdv4_ ignoriert alte vergiftete Einträge
 Dependencies: requests, Pillow, google-genai, instagrapi, curl_cffi
 """
 
@@ -23,6 +22,8 @@ import textwrap
 import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
 
@@ -51,9 +52,8 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 SEEN_FILE = Path("seen_deals.json")
 OUTPUT_IMAGE = Path("gaming_deal_card.jpg")
 CHANNEL_HANDLE = "@Gaming_Deals_DE"
-MAX_FEEDS_WORKERS = 6
 MAX_CANDIDATES_PER_RUN = 12
-SEEN_PREFIX = "mdv3_"
+SEEN_PREFIX = "mdv4_"
 
 HEADERS = {
     "User-Agent": (
@@ -65,49 +65,44 @@ HEADERS = {
     "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
 }
 
-# Funktionierende Feeds (neueste-deals war 404)
 MYDEALZ_FEEDS = [
     ("https://www.mydealz.de/rss/gruppe/gaming", False),
     ("https://www.mydealz.de/rss/gruppe/computer", True),
-    ("https://www.mydealz.de/rss/gruppe/elektronik", True),
-    ("https://www.mydealz.de/rss/gruppe/multimedia", True),
 ]
 
-# Breite Tech-/Gaming-Begriffe (auch ohne "Gaming"-Präfix)
 STRONG_TECH_KEYWORDS = [
-    "gaming", "controller", "gamepad", "headset", "kopfhörer", "headphone",
-    "maus", "mouse", "tastatur", "keyboard", "monitor", "bildschirm",
-    "mauspad", "mousepad", "mikrofon", "microphone", "webcam", "capture",
-    "docking", "dock", "ladestation", "stuhl", "chair", "tisch", "desk",
-    "gaming pc", "grafikkarte", "gpu", "cpu", "prozessor", "mainboard",
-    "ssd", "nvme", "festplatte", "hdd", "ram", "arbeitsspeicher", "netzteil",
-    "gehäuse", "rgb", "led strip", "konsole", "console", "ps5", "ps4",
-    "playstation", "xbox", "nintendo", "switch", "lenkrad", "racing wheel",
-    "joystick", "lüfter", "wasserkühlung", "aio", "router", "wlan", "mesh",
-    "repeater", "powerbank", "ladegerät", "usb-c", "usb c", "hub",
-    "laptop", "notebook", "pc", "tablet", "smartphone", "handy", "tv",
-    "fernseher", "beamer", "soundbar", "lautsprecher", "speaker",
-    "earbuds", "tws", "in-ear", "over-ear", "bluetooth",
-    "logitech", "razer", "steelseries", "corsair", "hyperx", "kingston",
-    "crucial", "sandisk", "seagate", "asus", "msi", "gigabyte", "zotac",
-    "be quiet", "bequiet", "arctic", "noctua", "nzxt", "cooler master",
-    "lian li", "thermaltake", "elgato", "anker", "baseus", "ugreen",
-    "samsung", "philips hue", "smart home", "steam key", "dlc", "remaster",
-    "trilogy", "bundle", "edition",
+    "gaming", "controller", "gamepad", "headset", "gaming maus", "gaming mouse",
+    "gaming tastatur", "gaming keyboard", "mechanisch", "monitor", "144hz",
+    "165hz", "240hz", "mauspad", "mousepad", "mikrofon", "microphone",
+    "webcam", "capture", "elgato", "stream deck", "docking", "ladestation",
+    "gaming stuhl", "gaming chair", "gaming tisch", "gaming desk", "gaming pc",
+    "grafikkarte", "gpu", "rtx", "radeon", "ryzen", "intel core", "mainboard",
+    "ssd", "nvme", "ddr4", "ddr5", "ram", "netzteil", "gehäuse", "rgb",
+    "konsole", "console", "ps5", "ps4", "playstation", "xbox", "nintendo",
+    "switch", "lenkrad", "racing wheel", "sim racing", "joystick", "lüfter",
+    "aio", "router", "powerbank", "ladegerät", "usb-c", "steam key", "dlc",
+    "remaster", "trilogy", "bundle", "edition", "logitech", "razer",
+    "steelseries", "corsair", "hyperx", "kingston", "crucial", "sandisk",
+    "seagate", "asus", "msi", "gigabyte", "zotac", "be quiet", "arctic",
+    "noctua", "nzxt", "cooler master", "lian li", "thermaltake", "anker",
+    "baseus", "ugreen", "tws", "earbuds",
 ]
 
-# Harte Blacklist – fliegt sofort raus
 BLOCK_KEYWORDS = [
     "stirnlampe", "kopflampe", "taschenlampe", "camping", "outdoor", "wander",
     "fahrrad", "bike", "bikelicht", "scooter", "angel", "sportlampe", "küche",
     "backen", "kochen", "haushalt", "rasenmäher", "werkzeug", "bohrmaschine",
-    "garten", "matratze", "kissen", "decke", "ventilator", "heizung",
-    "kaffeemaschine", "staubsauger", "waschmaschine", "kühlschrank", "backofen",
-    "pfanne", "topf", "messer", "schuhe", "kleidung", "jacke", "hose", "parfum",
-    "kosmetik", "shampoo", "zahnbürste", "lebensmittel", "getränk", "baby",
-    "haustier", "tier", "hund", "katze", "fitness", "yoga", "hantel",
-    "trinkflasche", "rucksack", "reise", "koffer", "regenschirm", "schmuck",
-    "brille", "sonnenbrille", "auto", "kfz", "motorrad", "wohnwagen",
+    "gravierstift", "schleif", "garten", "matratze", "kissen", "decke",
+    "ventilator", "heizung", "kaffeemaschine", "staubsauger", "waschmaschine",
+    "kühlschrank", "backofen", "pfanne", "topf", "messer", "schuhe", "kleidung",
+    "jacke", "hose", "parfum", "kosmetik", "shampoo", "zahnbürste",
+    "lebensmittel", "getränk", "baby", "haustier", "tier", "hund", "katze",
+    "fitness", "yoga", "hantel", "trinkflasche", "rucksack", "reise", "koffer",
+    "regenschirm", "schmuck", "brille", "sonnenbrille", "auto", "kfz",
+    "motorrad", "wohnwagen", "raspberry", "macbook", "mac mini", "imac",
+    "ipad", "iphone", "optiplex", "thinkcentre", "elitebook", "refurbished",
+    "smart tv", "fernseher", "beamer", "advent", "kalender", "3d-drucker",
+    "3d drucker", "filament",
 ]
 
 GAME_KEYWORDS = [
@@ -149,7 +144,7 @@ def http_get(
 
 
 # ---------------------------------------------------------------------------
-# Persistenz (nur mdv3_ IDs zählen -> alte vergiftete Einträge ignoriert)
+# Persistenz (ignoriert alte mdv3_ Einträge)
 # ---------------------------------------------------------------------------
 def stable_hash(text: str) -> str:
     return hashlib.md5(text.encode("utf-8", errors="ignore")).hexdigest()[:14]
@@ -160,7 +155,6 @@ def load_seen() -> List[str]:
         try:
             data = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
             if isinstance(data, list):
-                # Nur neue IDs akzeptieren; alte md_... verwerfen
                 return [x for x in data if isinstance(x, str) and x.startswith(SEEN_PREFIX)]
         except Exception:
             pass
@@ -170,7 +164,7 @@ def load_seen() -> List[str]:
 def save_seen(seen: List[str]) -> None:
     try:
         SEEN_FILE.write_text(
-            json.dumps(seen[-2500:], ensure_ascii=False, indent=2),
+            json.dumps(seen[-3000:], ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except Exception as e:
@@ -243,6 +237,8 @@ def is_relevant_gaming_deal(title: str, desc: str, strict_tech: bool) -> bool:
     text = f"{title} {desc}".lower()
     if any(bad in text for bad in BLOCK_KEYWORDS):
         return False
+    if re.match(r"^\s*ab\s+\d{1,2}\.\d{1,2}", text):
+        return False
     if strict_tech:
         if not any(kw in text for kw in STRONG_TECH_KEYWORDS):
             return False
@@ -265,12 +261,8 @@ def upgrade_mydealz_image_url(url: str) -> str:
     return u.replace("?&", "?").rstrip("?&")
 
 
-def upgrade_amazon_image_url(url: str) -> str:
-    return re.sub(r"\._[A-Z0-9_,]+_\.(jpg|jpeg|png)", r"._SL1500_.\1", url, flags=re.I)
-
-
 # ---------------------------------------------------------------------------
-# MyDealz Feeds
+# Quelle 1: MyDealz Gaming RSS
 # ---------------------------------------------------------------------------
 def parse_mydealz_feed(rss_url: str, require_tech_filter: bool) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
@@ -281,11 +273,26 @@ def parse_mydealz_feed(rss_url: str, require_tech_filter: bool) -> List[Dict[str
             return out
         root = ET.fromstring(resp.content)
         items = root.findall(".//item")[:30]
+        now = datetime.now(timezone.utc)
+
         for item in items:
             raw_title = (item.findtext("title") or "").strip()
             link = (item.findtext("link") or "").strip()
             desc = item.findtext("description") or ""
             guid = (item.findtext("guid") or link or raw_title).strip()
+            pub_raw = (item.findtext("pubDate") or "").strip()
+
+            # Alte Deals (>36h) überspringen
+            if pub_raw:
+                try:
+                    dt = parsedate_to_datetime(pub_raw)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    age_h = (now - dt).total_seconds() / 3600.0
+                    if age_h > 36:
+                        continue
+                except Exception:
+                    pass
 
             if not is_relevant_gaming_deal(raw_title, desc, require_tech_filter):
                 continue
@@ -333,7 +340,7 @@ def parse_mydealz_feed(rss_url: str, require_tech_filter: bool) -> List[Dict[str
 
             category = classify_deal(raw_title, desc)
             out.append({
-                "id": f"{SEEN_PREFIX}{stable_hash(guid)}",
+                "id": f"{SEEN_PREFIX}md_{stable_hash(guid)}",
                 "title": title_clean,
                 "category": category,
                 "price": price,
@@ -342,6 +349,7 @@ def parse_mydealz_feed(rss_url: str, require_tech_filter: bool) -> List[Dict[str
                 "image_url": image_candidates[0] if image_candidates else "",
                 "image_candidates": image_candidates,
                 "link": link,
+                "steam_appid": None,
                 "source": "mydealz",
             })
     except Exception as e:
@@ -349,12 +357,65 @@ def parse_mydealz_feed(rss_url: str, require_tech_filter: bool) -> List[Dict[str
     return out
 
 
-def fetch_mydealz_feeds(seen: List[str]) -> List[Dict[str, Any]]:
+# ---------------------------------------------------------------------------
+# Quelle 2: CheapShark API (Steam-Deals, live & blockfrei)
+# ---------------------------------------------------------------------------
+def fetch_cheapshark_deals() -> List[Dict[str, Any]]:
+    deals: List[Dict[str, Any]] = []
+    url = "https://www.cheapshark.com/api/1.0/deals"
+    params = {
+        "storeID": "1",          # 1 = Steam
+        "upperPrice": "45",
+        "lowerPrice": "3",
+        "sortBy": "Deal Rating",
+        "pageSize": "25",
+    }
+    try:
+        resp = http_get(url, params=params, timeout=20)
+        if resp.status_code != 200:
+            print(f"CheapShark HTTP {resp.status_code}")
+            return deals
+        for item in resp.json():
+            try:
+                savings = float(item.get("savings", 0))
+                if savings < 35:
+                    continue
+                sale = float(item.get("salePrice", 0))
+                normal = float(item.get("normalPrice", 0))
+                if sale <= 0 or normal <= sale:
+                    continue
+                title = clean_deal_title(item.get("title", ""))
+                if not title or len(title) < 2:
+                    continue
+                steam_appid = item.get("steamAppID")
+                deal_id = f"{SEEN_PREFIX}cs_{item.get('dealID')}"
+                deals.append({
+                    "id": deal_id,
+                    "title": title,
+                    "category": "GAME",
+                    "price": sale,
+                    "old_price": normal,
+                    "discount": int(round(savings)),
+                    "image_url": "",
+                    "image_candidates": [],
+                    "link": f"https://www.cheapshark.com/redirect?dealID={item.get('dealID')}",
+                    "steam_appid": str(steam_appid) if steam_appid else None,
+                    "source": "cheapshark",
+                })
+            except Exception as e:
+                print(f"CheapShark Item Fehler: {e}")
+    except Exception as e:
+        print(f"CheapShark Fehler: {e}")
+    return deals
+
+
+def fetch_all_deals(seen: List[str]) -> List[Dict[str, Any]]:
     deals: List[Dict[str, Any]] = []
     run_ids = set()
     run_titles = set()
 
-    with ThreadPoolExecutor(max_workers=MAX_FEEDS_WORKERS) as ex:
+    # MyDealz parallel
+    with ThreadPoolExecutor(max_workers=2) as ex:
         futures = {
             ex.submit(parse_mydealz_feed, u, flt): u
             for (u, flt) in MYDEALZ_FEEDS
@@ -369,18 +430,28 @@ def fetch_mydealz_feeds(seen: List[str]) -> List[Dict[str, Any]]:
             print(f"Feed {url}: {len(items)} Items")
             for it in items:
                 title_norm = re.sub(r"[^a-z0-9]+", "", it["title"].lower())[:50]
-                if it["id"] in seen or it["id"] in run_ids:
-                    continue
-                if title_norm in run_titles:
+                if it["id"] in seen or it["id"] in run_ids or title_norm in run_titles:
                     continue
                 deals.append(it)
                 run_ids.add(it["id"])
                 run_titles.add(title_norm)
+
+    # CheapShark
+    cs_items = fetch_cheapshark_deals()
+    print(f"CheapShark: {len(cs_items)} Items")
+    for it in cs_items:
+        title_norm = re.sub(r"[^a-z0-9]+", "", it["title"].lower())[:50]
+        if it["id"] in seen or it["id"] in run_ids or title_norm in run_titles:
+            continue
+        deals.append(it)
+        run_ids.add(it["id"])
+        run_titles.add(title_norm)
+
     return deals
 
 
 # ---------------------------------------------------------------------------
-# ASIN-Auflösung (inkl. Awin ued + Amazon-Suche)
+# ASIN-Auflösung ohne Amazon-Abruf (Awin / Visit / amzn.to / DDG / Bing)
 # ---------------------------------------------------------------------------
 def extract_amazon_asin_from_text(text: str) -> Optional[str]:
     if not text:
@@ -406,119 +477,86 @@ def extract_awin_ued_targets(page_html: str) -> List[str]:
     targets = []
     for m in re.findall(r"ued=([^&\"'\s<>]+)", page_html or "", flags=re.I):
         try:
-            decoded = urllib.parse.unquote(m)
-            if "amazon." in decoded.lower():
-                targets.append(decoded)
+            u1 = urllib.parse.unquote(m)
+            u2 = urllib.parse.unquote(u1)
+            if "amazon." in u1.lower():
+                targets.append(u1)
+            if "amazon." in u2.lower():
+                targets.append(u2)
         except Exception:
             continue
     return targets
 
 
-def fetch_asin_via_amazon_search(title: str) -> Optional[str]:
+def find_asin_via_web_search(title: str, hint: str = "") -> Optional[str]:
     clean = clean_deal_title(title)
     if not clean:
         return None
-    q = urllib.parse.quote_plus(clean)
-    url = f"https://www.amazon.de/s?k={q}&language=de_DE"
-    headers = dict(HEADERS)
-    headers["Accept-Language"] = "de-DE,de;q=0.9"
+    query = f'site:amazon.de/dp "{clean}"'
+    if hint:
+        query += f" {hint}"
+
+    # 1. DuckDuckGo HTML
     try:
-        if cffi_requests is not None:
-            resp = cffi_requests.get(
-                url, headers=headers, impersonate="safari17_0", timeout=20
-            )
-        else:
-            resp = requests.get(url, headers=headers, timeout=20)
-        if resp.status_code != 200:
-            print(f"Amazon Suche HTTP {resp.status_code}")
-            return None
-        page = html.unescape(resp.text).replace("\\/", "/")
-        page_clean = re.sub(
-            r'data-component-type="s-sponsored-result".*?(?=data-component-type="s-search-result"|$)',
-            "", page, flags=re.S,
+        resp = http_get(
+            "https://html.duckduckgo.com/html/",
+            params={"q": query},
+            timeout=15,
+            impersonate="chrome120",
         )
-        for m in re.findall(r'data-asin="([A-Z0-9]{10})"', page_clean):
-            if m and m != "0000000000":
-                return m.upper()
-        for m in re.findall(r'/dp/([A-Z0-9]{10})', page_clean):
-            return m.upper()
+        if resp.status_code == 200:
+            decoded = urllib.parse.unquote(html.unescape(resp.text))
+            asin = extract_amazon_asin_from_text(decoded)
+            if asin:
+                print(f"ASIN via DuckDuckGo: {asin}")
+                return asin
     except Exception as e:
-        print(f"Amazon Suche Fehler: {e}")
-    return None
+        print(f"DDG Suche Fehler: {e}")
 
-
-def parse_amazon_price(page_html: str) -> Optional[float]:
-    if not page_html:
-        return None
-    m = re.search(
-        r'<span class="a-price-whole">\s*([\d.]+)\s*(?:<span class="a-price-decimal">[.,]</span>\s*<span class="a-price-fraction">\s*(\d{2})</span>)?',
-        page_html,
-    )
-    if m:
-        whole = m.group(1).replace(".", "").replace(",", "")
-        frac = m.group(2) or "00"
-        try:
-            return float(f"{whole}.{frac}")
-        except ValueError:
-            pass
-    m = re.search(r'"priceAmount"\s*:\s*([\d.]+)', page_html)
-    if m:
-        try:
-            return float(m.group(1))
-        except ValueError:
-            pass
-    m = re.search(r'<span class="a-offscreen">\s*([\d.,]+)\s*€', page_html)
-    if m:
-        raw = m.group(1).replace(".", "").replace(",", ".")
-        try:
-            return float(raw)
-        except ValueError:
-            pass
-    return None
-
-
-def verify_amazon_asin(asin: str) -> Tuple[str, Optional[float]]:
-    """
-    Rückgabe: ("ok", preis), ("temp_error", None), ("expired", None)
-    """
-    url = f"https://www.amazon.de/dp/{asin}?language=de_DE"
-    headers = dict(HEADERS)
-    headers["Accept-Language"] = "de-DE,de;q=0.9"
+    # 2. Bing
     try:
-        if cffi_requests is not None:
-            resp = cffi_requests.get(
-                url, headers=headers, impersonate="chrome120", timeout=20
-            )
-        else:
-            resp = requests.get(url, headers=headers, timeout=20)
-        print(f"Amazon Verify HTTP {resp.status_code} für ASIN {asin}")
-        if resp.status_code in (404, 410):
-            return "expired", None
-        if resp.status_code != 200:
-            return "temp_error", None
-        page = resp.text.replace("\\/", "/")
-        low = page.lower()
-        if "captcha" in low or "robot check" in low:
-            print("Amazon Captcha erkannt -> temp_error.")
-            return "temp_error", None
-        if "derzeit nicht verfügbar" in low and parse_amazon_price(page) is None:
-            return "expired", None
-        price = parse_amazon_price(page)
-        print(f"Amazon aktueller Preis für {asin}: {price}")
-        return "ok", price
+        resp = http_get(
+            "https://www.bing.com/search",
+            params={"q": query, "setlang": "de"},
+            timeout=15,
+            impersonate="chrome120",
+        )
+        if resp.status_code == 200:
+            decoded = urllib.parse.unquote(html.unescape(resp.text))
+            asin = extract_amazon_asin_from_text(decoded)
+            if asin:
+                print(f"ASIN via Bing: {asin}")
+                return asin
     except Exception as e:
-        print(f"Amazon Verify Fehler: {e}")
-        return "temp_error", None
+        print(f"Bing Suche Fehler: {e}")
+
+    return None
 
 
-def resolve_amazon_asin(deal: Dict[str, Any]) -> Tuple[Optional[str], bool]:
+def resolve_asin_for_deal(deal: Dict[str, Any]) -> Optional[str]:
+    # 1. CheapShark-Spiel: direkt per Websuche nach Spieltitel
+    if deal.get("source") == "cheapshark":
+        hint = "PS5 Xbox Switch PC"
+        return find_asin_via_web_search(deal.get("title", ""), hint=hint)
+
+    # 2. MyDealz-Link prüfen
     page_url = deal.get("link", "")
     asin: Optional[str] = None
 
     if "amazon." in page_url.lower():
         asin = extract_amazon_asin_from_text(page_url)
         if asin:
-            return asin, True
+            return asin
+
+    if "amzn.to" in page_url.lower():
+        try:
+            resp = http_get(page_url, timeout=15, allow_redirects=True)
+            final_url = getattr(resp, "url", "") or ""
+            asin = extract_amazon_asin_from_text(final_url)
+            if asin:
+                return asin
+        except Exception:
+            pass
 
     if "mydealz.de" in page_url:
         try:
@@ -528,13 +566,24 @@ def resolve_amazon_asin(deal: Dict[str, Any]) -> Tuple[Optional[str], bool]:
 
                 asin = extract_amazon_asin_from_text(page)
                 if asin:
-                    return asin, True
+                    return asin
 
                 for target in extract_awin_ued_targets(page):
                     asin = extract_amazon_asin_from_text(target)
                     if asin:
-                        return asin, True
+                        return asin
 
+                # amzn.to Shortlinks im HTML
+                for short in re.findall(r"https?://amzn\.to/[A-Za-z0-9]+", page):
+                    try:
+                        r2 = http_get(short, timeout=12, allow_redirects=True)
+                        asin = extract_amazon_asin_from_text(getattr(r2, "url", "") or "")
+                        if asin:
+                            return asin
+                    except Exception:
+                        continue
+
+                # /visit/ Redirects
                 visit_urls = re.findall(
                     r'(?:https?://www\.mydealz\.de)?/visit/[^"\'<>\s]+', page
                 )
@@ -554,73 +603,24 @@ def resolve_amazon_asin(deal: Dict[str, Any]) -> Tuple[Optional[str], bool]:
                                     if asin:
                                         break
                         if asin:
-                            return asin, True
+                            return asin
                     except Exception:
                         continue
         except Exception as e:
             print(f"MyDealz Seite Fehler: {e}")
 
-    asin = fetch_asin_via_amazon_search(deal.get("title", ""))
-    if asin:
-        return asin, False
-    return None, False
-
-
-def validate_deal_on_amazon(deal: Dict[str, Any]) -> Tuple[str, Optional[str], Optional[str]]:
-    """
-    Rückgabe: (status, amazon_link, asin)
-    status: "ok", "expired", "not_amazon", "temp_error"
-    """
-    asin, from_direct = resolve_amazon_asin(deal)
-    if not asin:
-        print("Kein ASIN gefunden -> not_amazon.")
-        return "not_amazon", None, None
-
-    status, amz_price = verify_amazon_asin(asin)
-    if status == "temp_error":
-        print("Amazon temporär nicht erreichbar -> wird nicht als gesehen markiert.")
-        return "temp_error", None, None
-    if status == "expired":
-        print(f"ASIN {asin} existiert nicht mehr -> expired.")
-        return "expired", None, None
-
-    my_price = deal.get("price")
-    if my_price and amz_price is not None:
-        if amz_price > my_price * 1.15:
-            print(
-                f"Preis-Check fehlgeschlagen: MyDealz {my_price} € vs. Amazon {amz_price} € "
-                "-> abgelaufen, verworfen."
-            )
-            return "expired", None, None
-        old_price = deal.get("old_price")
-        deal["price"] = amz_price
-        if old_price and old_price > amz_price:
-            deal["discount"] = int(round((1 - amz_price / old_price) * 100))
-        print(f"Preis-Check OK -> Kartenpreis auf Amazon-Preis {amz_price} € gesetzt.")
-    elif amz_price is None:
-        # ASIN existiert (HTTP 200), aber kein Preis erkennbar:
-        # Nur bei direktem Amazon-Link durchlassen (mit MyDealz-Preis)
-        if from_direct and my_price:
-            print("Amazon-Preis nicht lesbar, aber Direktlink -> nutze MyDealz-Preis.")
-        else:
-            print("Kein Amazon-Preis bestätigt -> temp_error.")
-            return "temp_error", None, None
-
-    return "ok", f"https://www.amazon.de/dp/{asin}?tag={AMAZON_AFFILIATE_ID}", asin
+    # 3. Fallback: Websuche (DDG/Bing) nach Titel
+    return find_asin_via_web_search(deal.get("title", ""))
 
 
 # ---------------------------------------------------------------------------
-# Hochauflösende Originalbilder
+# Bilder (blockfrei über Amazon-Partner-CDN + Steam)
 # ---------------------------------------------------------------------------
 def download_single_image(url: str) -> Optional[Image.Image]:
     if not url:
         return None
     headers = dict(HEADERS)
     headers["Accept"] = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
-    if "amazon" in url.lower():
-        headers["Referer"] = "https://www.amazon.de/"
-    if "steamstatic.com" in url:
-        headers["Referer"] = "https://store.steampowered.com/"
     try:
         if cffi_requests is not None:
             resp = cffi_requests.get(url, headers=headers, impersonate="chrome", timeout=20)
@@ -635,43 +635,7 @@ def download_single_image(url: str) -> Optional[Image.Image]:
     return None
 
 
-def fetch_steam_hero_image(title: str) -> Optional[Image.Image]:
-    clean = clean_deal_title(title)
-    search_term = re.sub(
-        r"(?i)\b(definitive|deluxe|gold|ultimate|complete|premium|standard)\s+edition\b",
-        "", clean,
-    ).strip() or clean
-    try:
-        r = http_get(
-            "https://store.steampowered.com/api/storesearch/",
-            params={"term": search_term, "l": "german", "cc": "DE"},
-            timeout=15,
-        )
-        if r.status_code != 200:
-            return None
-        items = r.json().get("items", [])
-        if not items:
-            return None
-        appid = items[0].get("id")
-        if not appid:
-            return None
-        urls = [
-            f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/library_hero.jpg",
-            f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero.jpg",
-            f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/capsule_616x353.jpg",
-            f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/capsule_616x353.jpg",
-        ]
-        for u in urls:
-            img = download_single_image(u)
-            if img:
-                print(f"Steam Originalbild geladen: {img.width}x{img.height}")
-                return img
-    except Exception as e:
-        print(f"Steam Bildsuche Fehler: {e}")
-    return None
-
-
-def fetch_amazon_highres_image(asin: Optional[str]) -> Optional[Image.Image]:
+def fetch_amazon_affiliate_image(asin: Optional[str]) -> Optional[Image.Image]:
     if not asin:
         return None
     candidates = [
@@ -686,31 +650,44 @@ def fetch_amazon_highres_image(asin: Optional[str]) -> Optional[Image.Image]:
     for img_url in candidates:
         img = download_single_image(img_url)
         if img and img.width >= 300:
-            print(f"Amazon Originalbild geladen: {img.width}x{img.height}")
+            print(f"Amazon CDN Bild geladen: {img.width}x{img.height}")
             return img
+    return None
 
-    url = f"https://www.amazon.de/dp/{asin}"
-    try:
-        resp = http_get(url, timeout=20, referer="https://www.amazon.de/")
-        if resp.status_code == 200:
-            page = html.unescape(resp.text).replace("\\/", "/")
-            for pat in (
-                r'"hiRes"\s*:\s*"(https://[^"]+)"',
-                r'"large"\s*:\s*"(https://[^"]+)"',
-                r'data-old-hires="(https://[^"]+)"',
-                r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
-                r'<img[^>]+id="landingImage"[^>]+src="(https://[^"]+)"',
-            ):
-                m = re.search(pat, page, flags=re.I)
-                if m:
-                    raw = m.group(1)
-                    for candidate in (upgrade_amazon_image_url(raw), raw):
-                        img = download_single_image(candidate)
-                        if img:
-                            print(f"Amazon Originalbild geladen (Page): {img.width}x{img.height}")
-                            return img
-    except Exception as e:
-        print(f"Amazon Bild Fehler: {e}")
+
+def fetch_steam_hero_image(title: str, steam_appid: Optional[str] = None) -> Optional[Image.Image]:
+    appid = steam_appid
+    if not appid:
+        clean = clean_deal_title(title)
+        search_term = re.sub(
+            r"(?i)\b(definitive|deluxe|gold|ultimate|complete|premium|standard)\s+edition\b",
+            "", clean,
+        ).strip() or clean
+        try:
+            r = http_get(
+                "https://store.steampowered.com/api/storesearch/",
+                params={"term": search_term, "l": "german", "cc": "DE"},
+                timeout=15,
+            )
+            if r.status_code == 200:
+                items = r.json().get("items", [])
+                if items:
+                    appid = items[0].get("id")
+        except Exception as e:
+            print(f"Steam Suche Fehler: {e}")
+    if not appid:
+        return None
+    urls = [
+        f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/library_hero.jpg",
+        f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero.jpg",
+        f"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{appid}/capsule_616x353.jpg",
+        f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/header.jpg",
+    ]
+    for u in urls:
+        img = download_single_image(u)
+        if img:
+            print(f"Steam Hero geladen: {img.width}x{img.height}")
+            return img
     return None
 
 
@@ -723,16 +700,13 @@ def fetch_mydealz_highres_image(page_url: str) -> Optional[Image.Image]:
             return None
         text = resp.text.replace("\\/", "/")
         candidates: List[str] = []
-
         for srcset in re.findall(r'srcset="([^"]+)"', text, flags=re.I):
             for part in srcset.split(","):
                 p = part.strip().split(" ")[0]
                 if p.startswith("http"):
                     candidates.append(upgrade_mydealz_image_url(p))
-
         for pat in (
             r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
-            r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)["\']',
             r'"image"\s*:\s*"(https://[^"]+)"',
         ):
             m = re.search(pat, text, flags=re.I)
@@ -740,31 +714,34 @@ def fetch_mydealz_highres_image(page_url: str) -> Optional[Image.Image]:
                 u = html.unescape(m.group(1))
                 candidates.append(upgrade_mydealz_image_url(u))
                 candidates.append(u)
-
-        for img_url in list(dict.fromkeys(candidates))[:8]:
+        for img_url in list(dict.fromkeys(candidates))[:6]:
             img = download_single_image(img_url)
             if img and img.width >= 450:
-                print(f"Mydealz Originalbild geladen: {img.width}x{img.height}")
+                print(f"MyDealz Bild geladen: {img.width}x{img.height}")
                 return img
     except Exception as e:
-        print(f"Mydealz Bild Fehler: {e}")
+        print(f"MyDealz Bild Fehler: {e}")
     return None
 
 
-def download_original_image(deal: Dict[str, Any], asin: Optional[str]) -> Optional[Image.Image]:
-    if deal.get("category") == "GAME":
-        img = fetch_steam_hero_image(deal.get("title", ""))
+def download_best_deal_image(deal: Dict[str, Any], asin: Optional[str]) -> Optional[Image.Image]:
+    # 1. Spiel -> Steam Hero
+    if deal.get("category") == "GAME" or deal.get("source") == "cheapshark":
+        img = fetch_steam_hero_image(deal.get("title", ""), deal.get("steam_appid"))
         if img:
             return img
 
-    img = fetch_amazon_highres_image(asin)
+    # 2. Hardware -> Amazon Partner-CDN
+    img = fetch_amazon_affiliate_image(asin)
     if img:
         return img
 
+    # 3. MyDealz og:image
     img = fetch_mydealz_highres_image(deal.get("link", ""))
     if img:
         return img
 
+    # 4. RSS-Kandidaten
     best_img: Optional[Image.Image] = None
     best_width = 0
     for url in deal.get("image_candidates", []):
@@ -859,7 +836,6 @@ def make_ambient_background(size: int, product_img: Optional[Image.Image]) -> Im
     for y in range(size):
         t = y / size
         draw.line([(0, y), (size, y)], fill=(int(6 + 10 * t), int(8 + 12 * t), int(14 + 24 * t)))
-
     if product_img is not None:
         try:
             amb = ImageOps.fit(product_img, (size, size), method=RESAMPLE)
@@ -867,7 +843,6 @@ def make_ambient_background(size: int, product_img: Optional[Image.Image]) -> Im
             bg = Image.blend(bg, amb, alpha=0.32)
         except Exception:
             pass
-
     glow = Image.new("RGB", (size, size), (0, 0, 0))
     gdraw = ImageDraw.Draw(glow)
     gdraw.ellipse((-260, -260, 420, 420), fill=(0, 145, 255))
@@ -1134,14 +1109,14 @@ def main() -> int:
     seen = load_seen()
     gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-    deals = fetch_mydealz_feeds(seen)
+    deals = fetch_all_deals(seen)
     if not deals:
-        print("Keine neuen Gaming-/Zubehör-Deals gefunden.")
+        print("Keine neuen Gaming-Deals gefunden.")
         return 0
 
     accessories = [d for d in deals if d["category"] == "ACCESSORY"]
     games = [d for d in deals if d["category"] == "GAME"]
-    print(f"Gefunden: {len(accessories)} Zubehör-Deals, {len(games)} Spiele-Deals")
+    print(f"Gefunden: {len(accessories)} Zubehör/Hardware, {len(games)} Spiele")
 
     pool: List[Dict[str, Any]] = []
     for d in accessories:
@@ -1154,36 +1129,22 @@ def main() -> int:
     random.shuffle(pool)
 
     checked = 0
-    temp_errors = 0
-
     for deal in pool:
         if checked >= MAX_CANDIDATES_PER_RUN:
             break
-        if temp_errors >= 3:
-            print("3 temporäre Amazon-Fehler -> breche für diesen Lauf ab (nichts als gesehen markiert).")
-            break
         checked += 1
 
-        print(f"Prüfe Kandidat: {deal['title']} ({deal.get('price')} €)")
-        status, amazon_link, asin = validate_deal_on_amazon(deal)
+        print(f"Prüfe Kandidat: {deal['title']} ({deal.get('price')} €) [{deal.get('source')}]")
 
-        if status == "temp_error":
-            temp_errors += 1
-            print("-> Temporärer Fehler, nicht als gesehen markiert.")
+        asin = resolve_asin_for_deal(deal)
+        if not asin:
+            print("-> Keine ASIN gefunden, verwerfe Kandidat (nicht als gesehen markiert).")
             continue
 
-        if status in ("expired", "not_amazon"):
-            print(f"-> {status}, wird als gesehen markiert.")
-            seen.append(deal["id"])
-            continue
+        amazon_link = f"https://www.amazon.de/dp/{asin}?tag={AMAZON_AFFILIATE_ID}"
+        print(f"VALIDIERT: ASIN={asin} | Link={amazon_link}")
 
-        if status != "ok" or not amazon_link or not asin:
-            print("-> Unbekannter Status, überspringe.")
-            continue
-
-        print(f"VALIDIERT: {deal['title']} | ASIN={asin} | Link={amazon_link} | Preis={deal.get('price')} €")
-
-        product_img = download_original_image(deal, asin)
+        product_img = download_best_deal_image(deal, asin)
         card = render_deal_card(deal, product_img)
         card.save(OUTPUT_IMAGE, "JPEG", quality=94)
         print(f"Deal-Karte gespeichert: {OUTPUT_IMAGE}")
@@ -1208,10 +1169,10 @@ def main() -> int:
             print("Deal erfolgreich gepostet und als gesehen markiert.")
             return 0
 
-        print("Post fehlgeschlagen, versuche nächsten Kandidaten.")
+        print("Telegram-Post fehlgeschlagen, versuche nächsten Kandidaten.")
 
     save_seen(seen)
-    print("Lauf beendet ohne Post (alle Kandidaten verworfen oder temporär blockiert).")
+    print("Lauf beendet ohne Post.")
     return 0
 
 
