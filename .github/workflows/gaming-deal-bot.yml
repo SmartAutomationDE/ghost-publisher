@@ -41,8 +41,32 @@ jobs:
         if: always()
         run: |
           if [ -f seen_deals.json ]; then
+            cp seen_deals.json /tmp/new_seen.json
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
+            git fetch origin main
+            git reset --hard origin/main
+            python3 - <<'EOF'
+import json, os
+new_f = "/tmp/new_seen.json"
+old_f = "seen_deals.json"
+old = []
+if os.path.exists(old_f):
+    try:
+        old = json.load(open(old_f, encoding="utf-8"))
+    except Exception:
+        old = []
+try:
+    new = json.load(open(new_f, encoding="utf-8"))
+except Exception:
+    new = []
+if isinstance(old, list) and isinstance(new, list):
+    merged = list(dict.fromkeys(old + new))
+else:
+    merged = new
+with open(old_f, "w", encoding="utf-8") as f:
+    json.dump(merged[-2000:], f, ensure_ascii=False, indent=2)
+EOF
             git add seen_deals.json
             if ! git diff --cached --quiet; then
               git commit -m "Update seen deals [skip ci]"
