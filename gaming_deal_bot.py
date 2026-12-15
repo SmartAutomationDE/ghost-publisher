@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Gaming Deals DE - Always-On Single-Post Edition
-Wird extern (z.B. cron-job.org) alle 2-3 Minuten getriggert und postet
-jeweils genau einen hochwertigen Amazon-Gaming-Deal auf Telegram.
+Gaming Deals DE - Always-On Amazon Edition
+- Funktionierende MyDealz-RSS-Feeds (keine 404-Suchlinks)
+- Immer Amazon-Link mit Partner-ID (direkt /dp/ASIN oder Suchlink-Fallback)
+- 1080x1080 CEO-Karte: Ambient-Blur, Preis-Anker, Ersparnis, Telegram-Button
 Dependencies: requests, Pillow, google-genai, instagrapi
 """
 
@@ -54,41 +55,39 @@ HEADERS = {
     "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
 }
 
-# 22 Feeds: Gaming, PC, Konsolen, Zubehör, RGB, Stühle, Monitore, GPUs, Amazon-Suchen
+# (URL, braucht_Keyword_Filter)
 MYDEALZ_FEEDS = [
-    "https://www.mydealz.de/rss/gruppe/gaming",
-    "https://www.mydealz.de/rss/search?q=gaming+zubeh%C3%B6r",
-    "https://www.mydealz.de/rss/search?q=gaming+stuhl",
-    "https://www.mydealz.de/rss/search?q=gaming+tisch",
-    "https://www.mydealz.de/rss/search?q=gaming+monitor",
-    "https://www.mydealz.de/rss/search?q=gaming+headset",
-    "https://www.mydealz.de/rss/search?q=gaming+maus",
-    "https://www.mydealz.de/rss/search?q=gaming+tastatur",
-    "https://www.mydealz.de/rss/search?q=gaming+controller",
-    "https://www.mydealz.de/rss/search?q=gaming+pc",
-    "https://www.mydealz.de/rss/search?q=gaming+laptop",
-    "https://www.mydealz.de/rss/search?q=konsole",
-    "https://www.mydealz.de/rss/search?q=playstation+5",
-    "https://www.mydealz.de/rss/search?q=xbox+series",
-    "https://www.mydealz.de/rss/search?q=nintendo+switch",
-    "https://www.mydealz.de/rss/search?q=grafikkarte",
-    "https://www.mydealz.de/rss/search?q=ssd",
-    "https://www.mydealz.de/rss/search?q=rgb",
-    "https://www.mydealz.de/rss/search?q=gaming+amazon",
-    "https://www.mydealz.de/rss/search?q=pc+amazon",
-    "https://www.mydealz.de/rss/search?q=konsole+amazon",
-    "https://www.mydealz.de/rss/search?q=ps5+spiel+amazon",
+    ("https://www.mydealz.de/rss/gruppe/gaming", False),
+    ("https://www.mydealz.de/rss/neueste-deals", True),
+    ("https://www.mydealz.de/rss/gruppe/computer", True),
+    ("https://www.mydealz.de/rss/gruppe/elektronik", True),
+]
+
+TECH_KEYWORDS = [
+    "gaming", "controller", "gamepad", "headset", "kopfhörer", "headphone",
+    "maus", "mouse", "tastatur", "keyboard", "monitor", "bildschirm",
+    "mauspad", "mousepad", "mikrofon", "microphone", "webcam", "capture",
+    "docking", "dock", "ladestation", "stuhl", "chair", "tisch", "desk",
+    "zubehör", "tasche", "hülle", "case", "kabel", "hub", "soundbar",
+    "lautsprecher", "speaker", "ring light", "halterung", "gaming pc",
+    "grafikkarte", "gpu", "ssd", "ram", "netzteil", "gehäuse", "rgb",
+    "led", "konsole", "console", "ps5", "ps4", "playstation", "xbox",
+    "switch", "nintendo", "lenkrad", "wheel", "stick", "lüfter", "aio",
+    "router", "usb", "ladegerät", "powerbank", "spiel", "game", "steam",
+    "key", "dlc", "edition", "remaster", "bundle", "amazon", "pc", "laptop",
 ]
 
 ACCESSORY_KEYWORDS = [
-    "controller", "gamepad", "headset", "kopfhörer", "headphone", "maus", "mouse",
-    "tastatur", "keyboard", "monitor", "bildschirm", "mauspad", "mousepad",
-    "mikrofon", "microphone", "webcam", "capture", "docking", "dock", "ladestation",
-    "stuhl", "chair", "tisch", "desk", "zubehör", "tasche", "hülle", "case",
-    "skin", "kabel", "hub", "soundbar", "lautsprecher", "speaker", "ring light",
-    "halterung", "arm", "gaming pc", "grafikkarte", "gpu", "ssd", "ram", "netzteil",
-    "gehäuse", "rgb", "led", "strip", "konsole", "console", "ps5", "xbox", "switch",
-    "playstation", "nintendo", "lenkrad", "wheel", "stick", "lüfter", "aio", "router",
+    "controller", "gamepad", "headset", "kopfhörer", "headphone", "maus",
+    "mouse", "tastatur", "keyboard", "monitor", "bildschirm", "mauspad",
+    "mousepad", "mikrofon", "microphone", "webcam", "capture", "docking",
+    "dock", "ladestation", "stuhl", "chair", "tisch", "desk", "zubehör",
+    "tasche", "hülle", "case", "skin", "kabel", "hub", "soundbar",
+    "lautsprecher", "speaker", "ring light", "halterung", "arm", "gaming pc",
+    "grafikkarte", "gpu", "ssd", "ram", "netzteil", "gehäuse", "rgb", "led",
+    "strip", "konsole", "console", "ps5", "xbox", "switch", "playstation",
+    "nintendo", "lenkrad", "wheel", "stick", "lüfter", "aio", "router",
+    "powerbank", "ladegerät", "usb",
 ]
 
 GAME_KEYWORDS = [
@@ -101,7 +100,7 @@ RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
 
 
 # ---------------------------------------------------------------------------
-# Persistenz & deterministische IDs
+# Persistenz
 # ---------------------------------------------------------------------------
 def stable_hash(text: str) -> str:
     return hashlib.md5(text.encode("utf-8", errors="ignore")).hexdigest()[:14]
@@ -121,7 +120,7 @@ def load_seen() -> List[str]:
 def save_seen(seen: List[str]) -> None:
     try:
         SEEN_FILE.write_text(
-            json.dumps(seen[-1500:], ensure_ascii=False, indent=2),
+            json.dumps(seen[-2000:], ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except Exception as e:
@@ -129,24 +128,31 @@ def save_seen(seen: List[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Formatierung & Text-Helfer
+# Formatierung
 # ---------------------------------------------------------------------------
 def format_eur(value: float) -> str:
     return f"{value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " €"
 
 
 def parse_german_price(text: str) -> Optional[float]:
-    m = re.search(r"(\d{1,4}(?:[.,]\d{2}))\s*€", text)
+    t = (text or "").replace(",-", ".00")
+    m = re.search(r"(\d{1,4}(?:[.,]\d{2})?)\s*€", t)
     if not m:
         return None
+    raw = m.group(1)
+    if "," in raw:
+        raw = raw.replace(".", "").replace(",", ".")
     try:
-        return float(m.group(1).replace(".", "").replace(",", "."))
+        val = float(raw)
+        if 0.5 <= val <= 5000:
+            return val
     except ValueError:
-        return None
+        pass
+    return None
 
 
 def extract_discount(text: str) -> Optional[int]:
-    m = re.search(r"(-?\d{1,2})\s*%", text)
+    m = re.search(r"(-?\d{1,2})\s*%", text or "")
     if m:
         val = abs(int(m.group(1)))
         if 5 <= val <= 95:
@@ -206,9 +212,9 @@ def upgrade_amazon_image_url(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# MyDealz Feeds (parallel)
+# MyDealz Feeds
 # ---------------------------------------------------------------------------
-def parse_mydealz_feed(rss_url: str) -> List[Dict[str, Any]]:
+def parse_mydealz_feed(rss_url: str, require_tech_filter: bool) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     try:
         resp = requests.get(rss_url, headers=HEADERS, timeout=20)
@@ -216,12 +222,17 @@ def parse_mydealz_feed(rss_url: str) -> List[Dict[str, Any]]:
             print(f"Mydealz Feed HTTP {resp.status_code}: {rss_url}")
             return out
         root = ET.fromstring(resp.content)
-        items = root.findall(".//item")[:20]
+        items = root.findall(".//item")[:30]
         for item in items:
             raw_title = (item.findtext("title") or "").strip()
             link = (item.findtext("link") or "").strip()
             desc = item.findtext("description") or ""
             guid = (item.findtext("guid") or link or raw_title).strip()
+
+            combined_low = f"{raw_title} {desc}".lower()
+            if require_tech_filter:
+                if not any(kw in combined_low for kw in TECH_KEYWORDS):
+                    continue
 
             title_clean = clean_deal_title(raw_title)
             if not title_clean or len(title_clean) < 3:
@@ -289,7 +300,10 @@ def fetch_mydealz_feeds(seen: List[str]) -> List[Dict[str, Any]]:
     run_titles = set()
 
     with ThreadPoolExecutor(max_workers=MAX_FEEDS_WORKERS) as ex:
-        futures = {ex.submit(parse_mydealz_feed, u): u for u in MYDEALZ_FEEDS}
+        futures = {
+            ex.submit(parse_mydealz_feed, u, flt): u
+            for (u, flt) in MYDEALZ_FEEDS
+        }
         for fut in as_completed(futures):
             url = futures[fut]
             try:
@@ -311,7 +325,7 @@ def fetch_mydealz_feeds(seen: List[str]) -> List[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Amazon-Link-Auflösung
+# Amazon-Link-Auflösung inkl. Suchlink-Fallback
 # ---------------------------------------------------------------------------
 def extract_amazon_asin_from_text(text: str) -> Optional[str]:
     for pat in (
@@ -320,7 +334,7 @@ def extract_amazon_asin_from_text(text: str) -> Optional[str]:
         r"/dp/([A-Z0-9]{10})",
         r"ASIN[\"'=:\s]+([A-Z0-9]{10})",
     ):
-        m = re.search(pat, text, flags=re.I)
+        m = re.search(pat, text or "", flags=re.I)
         if m:
             return m.group(1).upper()
     return None
@@ -353,6 +367,12 @@ def resolve_amazon_link(deal: Dict[str, Any]) -> Tuple[Optional[str], Optional[s
             return f"https://www.amazon.de/dp/{asin}?tag={AMAZON_AFFILIATE_ID}", asin
         base = direct_amazon.split("?")[0]
         return f"{base}?tag={AMAZON_AFFILIATE_ID}", None
+
+    # Fallback: Amazon-Suchlink mit deiner Partner-ID (Provision bleibt aktiv!)
+    title = clean_deal_title(deal.get("title", ""))
+    if title:
+        q = urllib.parse.quote_plus(title)
+        return f"https://www.amazon.de/s?k={q}&tag={AMAZON_AFFILIATE_ID}", None
 
     return None, None
 
@@ -418,7 +438,6 @@ def fetch_steam_hero_image(title: str) -> Optional[Image.Image]:
 
 def fetch_amazon_highres_image(asin: Optional[str], amazon_link: str) -> Optional[Image.Image]:
     candidates: List[str] = []
-
     if asin:
         candidates.extend([
             (
@@ -436,7 +455,10 @@ def fetch_amazon_highres_image(asin: Optional[str], amazon_link: str) -> Optiona
             print(f"Amazon Originalbild geladen: {img.width}x{img.height}")
             return img
 
-    url = f"https://www.amazon.de/dp/{asin}" if asin else amazon_link
+    if not asin:
+        return None
+
+    url = f"https://www.amazon.de/dp/{asin}"
     try:
         resp = requests.get(url, headers=HEADERS, timeout=20)
         if resp.status_code == 200:
@@ -493,7 +515,7 @@ def fetch_mydealz_highres_image(page_url: str) -> Optional[Image.Image]:
 
         for img_url in list(dict.fromkeys(candidates))[:8]:
             img = download_single_image(img_url)
-            if img and img.width >= 500:
+            if img and img.width >= 450:
                 print(f"Mydealz Originalbild geladen: {img.width}x{img.height}")
                 return img
     except Exception as e:
@@ -526,7 +548,7 @@ def download_original_image(deal: Dict[str, Any], amazon_link: str, asin: Option
 
 
 # ---------------------------------------------------------------------------
-# Gemini Caption (streng Amazon als Ziel)
+# Gemini Caption
 # ---------------------------------------------------------------------------
 def generate_deal_caption(client: Optional[genai.Client], deal: Dict[str, Any]) -> str:
     price = deal.get("price")
@@ -586,7 +608,7 @@ def generate_deal_caption(client: Optional[genai.Client], deal: Dict[str, Any]) 
 
 
 # ---------------------------------------------------------------------------
-# Premium Deal-Card Rendering (1080x1080)
+# Deal-Card Rendering (1080x1080)
 # ---------------------------------------------------------------------------
 def get_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont:
     candidates = [
@@ -796,7 +818,6 @@ def render_deal_card(deal: Dict[str, Any], product_img: Optional[Image.Image]) -
     brand_font = get_font(24, bold=True)
     draw.text((58, H - 52), CHANNEL_HANDLE, font=brand_font, fill=(145, 165, 200))
 
-    # Pfeil-Fix: DejaVuSans unterstützt ↓ (U+2193), kein kaputtes Emoji-Kästchen mehr
     cta_font = get_font(27, bold=True)
     cta = "↓ JETZT UNTEN SICHERN"
     cb = draw.textbbox((0, 0), cta, font=cta_font)
@@ -806,7 +827,7 @@ def render_deal_card(deal: Dict[str, Any], product_img: Optional[Image.Image]) -
 
 
 # ---------------------------------------------------------------------------
-# Telegram & optional Instagram
+# Telegram & Instagram
 # ---------------------------------------------------------------------------
 def post_to_telegram(image_path: Path, caption: str, deal_link: str, deal: Dict[str, Any]) -> bool:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -871,7 +892,7 @@ def post_to_instagram(image_path: Path, caption: str, deal_link: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Main (Single-Post-Modus: 1 Deal pro externem Trigger)
+# Main
 # ---------------------------------------------------------------------------
 def main() -> int:
     if not AMAZON_AFFILIATE_ID:
