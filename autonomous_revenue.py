@@ -12,11 +12,12 @@ import os
 import re
 import sys
 import urllib.parse
+from collections import deque
 from pathlib import Path
-from typing import Optional, List
+from typing import Optional
 
 import requests
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageStat
 from google import genai
 from google.genai import types
 from huggingface_hub import InferenceClient
@@ -97,7 +98,7 @@ def discover_product(client: genai.Client) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Step 2: Amazon ASIN + image analysis
+# Step 2: Amazon ASIN + echtes Produktbild
 # ---------------------------------------------------------------------------
 def find_amazon_asin(search_query: str) -> Optional[str]:
     try:
@@ -121,6 +122,7 @@ def get_amazon_product_image(asin: str) -> Optional[bytes]:
     try:
         resp = amazon_get(f"https://www.amazon.de/dp/{asin}")
         if resp.status_code != 200:
+            print(f"Amazon Produktseite HTTP {resp.status_code}")
             return None
         patterns = [
             r'"hiRes":"(https://[^"]+)"',
@@ -133,6 +135,7 @@ def get_amazon_product_image(asin: str) -> Optional[bytes]:
                 img_url = m.group(1).replace("\\/", "/")
                 img_resp = requests.get(img_url, headers=BROWSER_HEADERS, timeout=20)
                 if img_resp.status_code == 200 and len(img_resp.content) > 5000:
+                    print(f"Amazon Produktbild geladen ({len(img_resp.content)//1024} KB)")
                     return img_resp.content
         return None
     except Exception as e:
@@ -179,27 +182,28 @@ def build_flux_prompt_gemini(
     )
     instruction = (
         "You are an expert prompt engineer for FLUX.1. Write ONE single English "
-        "image-generation prompt (max 85 words) for a photorealistic commercial product photo.\n"
+        "image-generation prompt (max 85 words) for a photorealistic commercial hero shot.\n"
         f"- Exact product: {product_name} ({search_query})\n"
         f"- Niche: {niche}\n"
         f"- {desc_block}\n"
-        "Scene requirements:\n"
-        "- Show ONLY this single product as the clear main subject, centered on a dark matte "
-        "gaming desk or modern smart-home desk.\n"
-        "- Subtle RGB accent lighting (cyan/purple/magenta) blurred in the background, "
-        "shallow depth of field, bokeh, moody dark atmosphere.\n"
-        "- Soft studio key light, gentle rim light, realistic reflections.\n"
-        "- 50mm lens, f/2.8, sharp focus on the product, 1:1 square composition.\n"
-        "- Strictly NO text, NO letters, NO logos, NO watermarks, NO people, NO hands, "
-        "NO notebooks, NO pens, NO coffee cups, NO unrelated objects.\n"
-        "Return ONLY the prompt text, no quotes, no explanation."
+        "CRITICAL REQUIREMENTS:\n"
+        "- The product itself must be LARGE, SHARP, and occupy 60-75% of the frame, "
+        "centered as the unmistakable hero subject.\n"
+        "- It is a close-up studio product photograph of ONLY this single product.\n"
+        "- Background: heavily blurred dark matte gaming desk with subtle cyan/purple RGB "
+        "glow far behind, strong bokeh.\n"
+        "- Soft studio key light, gentle rim light, realistic reflections on the product.\n"
+        "- 50mm macro lens, f/2.8, razor sharp focus on the product, 1:1 square.\n"
+        "- STRICTLY NO monitors, NO keyboards, NO desks in focus, NO text, NO logos, "
+        "NO watermarks, NO people, NO hands, NO notebooks, NO pens, NO cups.\n"
+        "Return ONLY the prompt text."
     )
     try:
         response = client.models.generate_content(
             model=GEMINI_MODEL,
             contents=instruction,
             config=types.GenerateContentConfig(
-                temperature=0.75,
+                temperature=0.7,
                 max_output_tokens=300,
             ),
         )
@@ -211,16 +215,45 @@ def build_flux_prompt_gemini(
 
     desc = vision_description.strip() or f"{product_name} ({search_query})"
     return (
-        f"Photorealistic commercial product photo showing only {desc} as the central subject, "
-        f"placed on a dark matte gaming desk, subtle RGB accent lighting blurred in the dark "
-        f"background, shallow depth of field, bokeh, soft studio key light, gentle rim light, "
-        f"50mm lens, f/2.8, sharp focus, 1:1 square, no text, no logos, no people, no hands, "
-        f"no notebooks, no pens, no coffee cups."
+        f"Close-up commercial studio product photo of ONLY {desc}, the product fills 70% of "
+        f"the frame and is razor sharp in the center. Heavily blurred dark gaming desk with "
+        f"subtle cyan and purple RGB glow far in the background, strong bokeh, soft studio key "
+        f"light, gentle rim light, 50mm macro lens, f/2.8, 1:1 square, no monitors, no keyboards, "
+        f"no text, no logos, no people, no hands."
     )
 
 
 # ---------------------------------------------------------------------------
-# Step 3b: HuggingFace FLUX + freier FLUX-Backup
+# Step 3b: Qualitätsprüfung für KI-Bilder (verhindert leere/verschwommene Szene)
+# ---------------------------------------------------------------------------
+def is_usable_product_image(img: Image.Image) -> bool:
+    """
+    Grobe Prüfung: Das Bild muss ausreichend Kontrast/Details in der Mitte haben,
+    damit keine leere, stark verschwommene Hintergrundszene gepostet wird.
+    """
+    try:
+        gray = img.convert("L")
+        w, h = gray.size
+        center = gray.crop((w // 4, h // 4, 3 * w // 4, 3 * h // 4))
+        stat = ImageStat.Stat(center)
+        stddev = stat.stddev[0]
+        mean = stat.mean[0]
+        print(f"Bildprüfung: mean={mean:.1f}, stddev={stddev:.1f}")
+        # Zu dunkel/leer oder komplett verwaschen -> unbrauchbar
+        if mean < 15:
+            print("Bildprüfung: Bild ist fast schwarz -> unbrauchbar.")
+            return False
+        if stddev < 18:
+            print("Bildprüfung: Zu wenig Kontrast/Details -> unbrauchbar.")
+            return False
+        return True
+    except Exception as e:
+        print(f"Bildprüfung Fehler: {e}")
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Step 3c: HuggingFace FLUX + Pollinations Backup
 # ---------------------------------------------------------------------------
 def generate_image_hf(prompt: str) -> Optional[Image.Image]:
     if not HUGGINGFACE_API_KEY:
@@ -243,14 +276,10 @@ def generate_image_hf(prompt: str) -> Optional[Image.Image]:
 
 
 def generate_image_pollinations_flux(prompt: str) -> Optional[Image.Image]:
-    """
-    Kostenloser FLUX-Backup ohne API-Key, falls HF-Token keine Inference-Credits hat.
-    Liefert ein echtes KI-generiertes Produktbild statt eines fremden Stockfotos.
-    """
     encoded = urllib.parse.quote(prompt[:1500], safe="")
     url = (
         f"https://image.pollinations.ai/prompt/{encoded}"
-        f"?width=1080&height=1080&model=flux&nologo=true&enhance=false&seed={os.getpid()}"
+        f"?width=1080&height=1080&model=flux&nologo=true&enhance=false"
     )
     try:
         resp = requests.get(url, headers=BROWSER_HEADERS, timeout=90)
@@ -266,21 +295,17 @@ def generate_image_pollinations_flux(prompt: str) -> Optional[Image.Image]:
 
 
 # ---------------------------------------------------------------------------
-# Step 3c: Echtes Amazon-Produktbild auf dunklen RGB-Desk komponieren
+# Step 3d: Echtes Amazon-Produktbild auf dunklen RGB-Desk komponieren
 # ---------------------------------------------------------------------------
 def _remove_white_background_floodfill(img: Image.Image) -> Image.Image:
-    """Entfernt weißen Hintergrund per Floodfill von den Rändern (schont weiße Produktteile)."""
     rgba = img.convert("RGBA")
     w, h = rgba.size
     pixels = rgba.load()
-
-    # Floodfill-ähnliche BFS von allen 4 Rändern für helle Pixel
-    from collections import deque
     visited = [[False] * w for _ in range(h)]
     q = deque()
 
     def is_bg(r, g, b):
-        return r > 238 and g > 238 and b > 238
+        return r > 236 and g > 236 and b > 236
 
     for x in range(w):
         for y in (0, h - 1):
@@ -305,76 +330,69 @@ def _remove_white_background_floodfill(img: Image.Image) -> Image.Image:
                 if is_bg(nr, ng, nb):
                     visited[ny][nx] = True
                     q.append((nx, ny))
-
     return rgba
 
 
 def _make_dark_rgb_background(size: int = 1080) -> Image.Image:
-    """Erzeugt einen dunklen Gaming-Desk-Hintergrund mit subtilem RGB-Glow."""
-    bg = Image.new("RGB", (size, size), (10, 12, 18))
+    bg = Image.new("RGB", (size, size), (8, 10, 16))
     draw = ImageDraw.Draw(bg)
-
-    # Vertikaler dunkler Verlauf
     for y in range(size):
         t = y / size
-        r = int(10 + 10 * t)
-        g = int(12 + 12 * t)
-        b = int(18 + 22 * t)
-        draw.line([(0, y), (size, y)], fill=(r, g, b))
+        draw.line(
+            [(0, y), (size, y)],
+            fill=(int(8 + 10 * t), int(10 + 12 * t), int(16 + 24 * t)),
+        )
 
-    # RGB-Glow-Ebenen
     glow = Image.new("RGB", (size, size), (0, 0, 0))
     gdraw = ImageDraw.Draw(glow)
-    gdraw.ellipse((-250, -250, 450, 450), fill=(0, 140, 255))
-    gdraw.ellipse((650, 550, 1350, 1250), fill=(170, 0, 255))
-    gdraw.ellipse((350, -300, 950, 300), fill=(0, 255, 190))
-    glow = glow.filter(ImageFilter.GaussianBlur(180))
-
-    bg = Image.blend(bg, glow, alpha=0.28)
-    return bg
+    gdraw.ellipse((-300, -300, 400, 400), fill=(0, 140, 255))
+    gdraw.ellipse((680, 580, 1380, 1280), fill=(170, 0, 255))
+    gdraw.ellipse((350, -320, 950, 280), fill=(0, 255, 190))
+    glow = glow.filter(ImageFilter.GaussianBlur(190))
+    return Image.blend(bg, glow, alpha=0.30)
 
 
 def composite_real_product_on_dark_desk(product_image_bytes: bytes) -> Optional[Image.Image]:
     """
-    Platziert das ECHTE Amazon-Produktfoto freigestellt auf einem dunklen RGB-Desk.
-    Garantiert, dass Bild und Caption 100% zusammenpassen.
+    Platziert das ECHTE Amazon-Produktfoto freigestellt & groß auf einen dunklen RGB-Desk.
+    100% passend zu Caption und Produkt.
     """
     try:
         prod = Image.open(io.BytesIO(product_image_bytes)).convert("RGB")
         w, h = prod.size
-        # Auf sinnvolle Größe bringen
-        max_dim = 720
+
+        # Produkt deutlich größer skalieren (Hero-Shot)
+        max_dim = 820
         scale = min(max_dim / w, max_dim / h)
-        if scale < 1:
-            prod = prod.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        if scale != 1:
+            prod = prod.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
 
         prod_rgba = _remove_white_background_floodfill(prod)
+        pw, ph = prod_rgba.size
 
         canvas = _make_dark_rgb_background(1080).convert("RGBA")
-
-        # Schatten
-        shadow = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
-        pw, ph = prod_rgba.size
         px = (1080 - pw) // 2
-        py = (1080 - ph) // 2 + 20
+        py = (1080 - ph) // 2
+
+        # Weicher Schatten unter dem Produkt
+        shadow = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
         sdraw = ImageDraw.Draw(shadow)
         sdraw.rounded_rectangle(
-            (px + 20, py + 30, px + pw - 20, py + ph + 20),
-            radius=40,
-            fill=(0, 0, 0, 180),
+            (px + 30, py + ph - 40, px + pw - 30, py + ph + 50),
+            radius=60,
+            fill=(0, 0, 0, 200),
         )
-        shadow = shadow.filter(ImageFilter.GaussianBlur(35))
+        shadow = shadow.filter(ImageFilter.GaussianBlur(40))
         canvas = Image.alpha_composite(canvas, shadow)
 
-        # Produkt zentrieren
-        canvas.alpha_composite(prod_rgba, (px, (1080 - ph) // 2))
+        canvas.alpha_composite(prod_rgba, (px, py))
 
-        # Leichte Vignette
+        # Dezente Vignette
         vignette = Image.new("L", (1080, 1080), 0)
         vdraw = ImageDraw.Draw(vignette)
-        vdraw.ellipse((-150, -150, 1230, 1230), fill=255)
-        vignette = vignette.filter(ImageFilter.GaussianBlur(120))
-        dark = Image.new("RGBA", (1080, 1080), (0, 0, 0, 90))
+        vdraw.ellipse((-180, -180, 1260, 1260), fill=255)
+        vignette = vignette.filter(ImageFilter.GaussianBlur(130))
+        dark = Image.new("RGBA", (1080, 1080), (0, 0, 0, 80))
         canvas = Image.composite(canvas, Image.alpha_composite(canvas, dark), vignette)
 
         print("Echtes Amazon-Produktbild auf dunklen RGB-Desk komponiert.")
@@ -385,7 +403,7 @@ def composite_real_product_on_dark_desk(product_image_bytes: bytes) -> Optional[
 
 
 # ---------------------------------------------------------------------------
-# Step 3d: Strenger Pixabay-Fallback (nur passende Produktbilder, sonst Abbruch)
+# Step 3e: Strenger Pixabay-Fallback (nur passende Produktbilder, sonst Abbruch)
 # ---------------------------------------------------------------------------
 def search_pixabay_product_strict(search_query: str) -> Optional[bytes]:
     if not PIXABAY_API_KEY:
@@ -404,9 +422,7 @@ def search_pixabay_product_strict(search_query: str) -> Optional[bytes]:
         "safesearch": "true",
     }
     try:
-        resp = requests.get(
-            PIXABAY_URL, params=params, headers=BROWSER_HEADERS, timeout=20
-        )
+        resp = requests.get(PIXABAY_URL, params=params, headers=BROWSER_HEADERS, timeout=20)
         if resp.status_code != 200:
             print(f"Pixabay HTTP {resp.status_code}")
             return None
@@ -414,21 +430,22 @@ def search_pixabay_product_strict(search_query: str) -> Optional[bytes]:
         if not hits:
             return None
 
-        query_words = [w.lower() for w in re.findall(r"[a-zA-Z0-9]+", search_query) if len(w) > 2]
+        query_words = [
+            w.lower() for w in re.findall(r"[a-zA-Z0-9]+", search_query) if len(w) > 2
+        ]
 
         for hit in hits:
             tags = (hit.get("tags") or "").lower()
-            # Generische Büro-/Schreibtisch-Motive strikt ablehnen
             if any(
                 bad in tags
                 for bad in [
                     "notebook", "pen", "pencil", "coffee", "cup", "stationery",
                     "paper", "office desk", "white background", "isolated",
                     "car", "vehicle", "electric vehicle", "charging station",
+                    "monitor", "keyboard", "laptop screen", "silhouette",
                 ]
             ):
                 continue
-            # Mindestens ein Suchwort muss in den Tags vorkommen
             if query_words and not any(qw in tags for qw in query_words):
                 continue
 
@@ -544,33 +561,46 @@ def main() -> int:
         description = describe_product_image(client, product_image_bytes)
         print(f"Vision description: {description[:160]}...")
 
-    # --- Step 3: Bildgenerierung ---
-    flux_prompt = build_flux_prompt_gemini(
-        client, product_name, search_query, niche, description
-    )
-    print(f"FLUX Prompt: {flux_prompt[:220]}...")
-
+    # --- Step 3: Bildgenerierung mit neuer Priorität ---
     final_image: Optional[Image.Image] = None
 
-    # Priorität 1: Offizielles HuggingFace SDK
-    final_image = generate_image_hf(flux_prompt)
-
-    # Priorität 2: Freier FLUX-Backup (echtes KI-Produktbild, kein Stockfoto)
-    if final_image is None:
-        print("HuggingFace fehlgeschlagen -> versuche Pollinations FLUX Backup...")
-        final_image = generate_image_pollinations_flux(flux_prompt)
-
-    # Priorität 3: Echtes Amazon-Produktfoto auf dunklen RGB-Desk komponieren
-    if final_image is None and product_image_bytes is not None:
-        print("KI-Bildgenerierung fehlgeschlagen -> komponiere echtes Amazon-Produktfoto...")
+    # PRIORITÄT 1: Echtes Amazon-Produktbild auf dunklen RGB-Desk komponieren
+    # (immer 100% passend zum Text, sobald ASIN/Bild gefunden wurde)
+    if product_image_bytes is not None:
         final_image = composite_real_product_on_dark_desk(product_image_bytes)
 
-    # Priorität 4: Strenger Pixabay-Fallback (nur wenn Suchbegriff wirklich passt)
+    # PRIORITÄT 2: KI-Bildgenerierung via HF FLUX
     if final_image is None:
-        print("Versuche strengen Pixabay-Fallback mit konkretem Produktbegriff...")
+        flux_prompt = build_flux_prompt_gemini(
+            client, product_name, search_query, niche, description
+        )
+        print(f"FLUX Prompt: {flux_prompt[:220]}...")
+        candidate = generate_image_hf(flux_prompt)
+        if candidate is not None and is_usable_product_image(candidate):
+            final_image = candidate
+        elif candidate is not None:
+            print("HF-Bild war unbrauchbar -> verwerfe es.")
+
+    # PRIORITÄT 3: Pollinations FLUX Backup
+    if final_image is None:
+        flux_prompt = build_flux_prompt_gemini(
+            client, product_name, search_query, niche, description
+        )
+        print("Versuche Pollinations FLUX Backup...")
+        candidate = generate_image_pollinations_flux(flux_prompt)
+        if candidate is not None and is_usable_product_image(candidate):
+            final_image = candidate
+        elif candidate is not None:
+            print("Pollinations-Bild war unbrauchbar -> verwerfe es.")
+
+    # PRIORITÄT 4: Strenger Pixabay-Fallback
+    if final_image is None:
+        print("Versuche strengen Pixabay-Fallback...")
         pix_bytes = search_pixabay_product_strict(search_query)
         if pix_bytes is not None:
-            final_image = Image.open(io.BytesIO(pix_bytes)).convert("RGB")
+            candidate = Image.open(io.BytesIO(pix_bytes)).convert("RGB")
+            if is_usable_product_image(candidate):
+                final_image = candidate
 
     if final_image is None:
         print(
