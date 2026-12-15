@@ -1,0 +1,40 @@
+name: Repository Keepalive
+
+on:
+  schedule:
+    - cron: "17 4 * * *"     # täglicher Check um 04:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Commit keepalive every 45 days
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if [ -f .last_keepalive ]; then
+            LAST=$(cat .last_keepalive)
+          else
+            LAST=0
+          fi
+          NOW=$(date +%s)
+          DIFF_DAYS=$(( (NOW - LAST) / 86400 ))
+          echo "Tage seit letztem Keepalive: $DIFF_DAYS"
+          if [ "$DIFF_DAYS" -ge 45 ]; then
+            echo "$NOW" > .last_keepalive
+            git add .last_keepalive
+            git commit -m "Keepalive [skip ci]"
+            git push
+            echo "Keepalive-Commit erstellt."
+          else
+            echo "Noch kein Keepalive nötig."
+          fi
