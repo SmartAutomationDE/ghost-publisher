@@ -46,9 +46,9 @@ jobs:
             git add seen_deals.json
             if git diff --cached --quiet; then
               echo "No changes in seen_deals.json."
-            else
-              git commit -m "Update seen deals [skip ci]"
-              git pull --no-rebase -X ours origin main
-              git push
+              exit 0
             fi
+            git commit -m "Update seen deals [skip ci]"
+            git pull --no-rebase -X ours origin main || true
+            git push
           fi
