@@ -1,7 +1,7 @@
 name: Gaming Deal Bot
 
 on:
-  workflow_dispatch:          # Wird von cron-job.org alle 2-3 Minuten aufgerufen
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -35,7 +35,6 @@ jobs:
           AMAZON_AFFILIATE_ID: ${{ secrets.AMAZON_AFFILIATE_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          # INSTAGRAM_SESSION_ID bewusst nicht gesetzt -> nur Telegram
         run: python gaming_deal_bot.py
 
       - name: Persist seen_deals.json
