@@ -52,22 +52,40 @@ BROWSER_HEADERS = {
     "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
 }
 
+FORBIDDEN_PROMPT_WORDS = (
+    "woman", "women", "man", "men", "girl", "boy", "person", "people",
+    "portrait", "face", "human", "model", "character", "anime", "manga",
+    "illustration", "drawing", "painting", "cartoon", "selfie", "headshot",
+    "avatar", "cyborg", "android"
+)
+
 
 # ---------------------------------------------------------------------------
 # Helper: Amazon request with browser TLS fingerprint
 # ---------------------------------------------------------------------------
 def amazon_get(url: str, params: Optional[dict] = None, timeout: int = 25):
     if cffi_requests is not None:
-        try:
-            return cffi_requests.get(
-                url,
-                params=params,
-                impersonate="chrome",
-                timeout=timeout,
-            )
-        except Exception as e:
-            print(f"curl_cffi Fehler: {e}")
-    return requests.get(url, params=params, headers=BROWSER_HEADERS, timeout=timeout)
+        for imp in ("chrome", "chrome124", "safari17_0"):
+            try:
+                resp = cffi_requests.get(
+                    url,
+                    params=params,
+                    impersonate=imp,
+                    timeout=timeout,
+                )
+                if resp.status_code == 200:
+                    return resp
+                print(f"curl_cffi ({imp}) HTTP {resp.status_code}")
+            except Exception as e:
+                print(f"curl_cffi ({imp}) Fehler: {e}")
+    try:
+        return requests.get(url, params=params, headers=BROWSER_HEADERS, timeout=timeout)
+    except Exception as e:
+        print(f"requests Fallback Fehler: {e}")
+        class Dummy:
+            status_code = 500
+            text = ""
+        return Dummy()
 
 
 # ---------------------------------------------------------------------------
@@ -106,12 +124,15 @@ def find_amazon_asin(search_query: str) -> Optional[str]:
         if resp.status_code != 200:
             print(f"Amazon Suche HTTP {resp.status_code}")
             return None
-        asins = re.findall(r"/dp/([A-Z0-9]{10})", resp.text)
-        if asins:
-            return asins[0]
-        asins = re.findall(r'data-asin="([A-Z0-9]{10})"', resp.text)
-        if asins:
-            return asins[0]
+        for pat in (
+            r"/dp/([A-Z0-9]{10})",
+            r'data-asin="([A-Z0-9]{10})"',
+            r"ASIN=([A-Z0-9]{10})",
+        ):
+            asins = re.findall(pat, resp.text)
+            if asins:
+                return asins[0]
+        print("Amazon: Keine ASIN im HTML gefunden.")
         return None
     except Exception as e:
         print(f"Amazon ASIN Fehler: {e}")
@@ -127,7 +148,9 @@ def get_amazon_product_image(asin: str) -> Optional[bytes]:
         patterns = [
             r'"hiRes":"(https://[^"]+)"',
             r'"large":"(https://[^"]+)"',
+            r'"displayUrl":"(https://[^"]+)"',
             r'<img[^>]+id="landingImage"[^>]+src="(https://[^"]+)"',
+            r'<meta[^>]+property="og:image"[^>]+content="(https://[^"]+)"',
         ]
         for pat in patterns:
             m = re.search(pat, resp.text)
@@ -137,6 +160,7 @@ def get_amazon_product_image(asin: str) -> Optional[bytes]:
                 if img_resp.status_code == 200 and len(img_resp.content) > 5000:
                     print(f"Amazon Produktbild geladen ({len(img_resp.content)//1024} KB)")
                     return img_resp.content
+        print("Amazon: Kein Produktbild in der Seite gefunden.")
         return None
     except Exception as e:
         print(f"Amazon Bild Fehler: {e}")
@@ -155,7 +179,8 @@ def describe_product_image(client: genai.Client, image_bytes: bytes) -> str:
                     "for an image generation prompt. Focus on: exact shape, color, materials, "
                     "surface finish, ports/buttons, size proportions, distinctive features. "
                     "Describe ONLY the product itself, ignore the background. "
-                    "Write in English, 2-3 sentences, no marketing fluff."
+                    "Write in English, 2-3 sentences, no marketing fluff. "
+                    "Never mention people, hands or humans."
                 ),
             ],
         )
@@ -166,7 +191,7 @@ def describe_product_image(client: genai.Client, image_bytes: bytes) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Step 3a: Gemini schreibt den FLUX-Prompt
+# Step 3a: Gemini schreibt den FLUX-Prompt (strikt Produkt, keine Personen)
 # ---------------------------------------------------------------------------
 def build_flux_prompt_gemini(
     client: genai.Client,
@@ -182,51 +207,57 @@ def build_flux_prompt_gemini(
     )
     instruction = (
         "You are an expert prompt engineer for FLUX.1. Write ONE single English "
-        "image-generation prompt (max 85 words) for a photorealistic commercial hero shot.\n"
+        "image-generation prompt (max 85 words) for a photorealistic commercial product photo.\n"
         f"- Exact product: {product_name} ({search_query})\n"
         f"- Niche: {niche}\n"
         f"- {desc_block}\n"
         "CRITICAL REQUIREMENTS:\n"
-        "- The product itself must be LARGE, SHARP, and occupy 60-75% of the frame, "
-        "centered as the unmistakable hero subject.\n"
-        "- It is a close-up studio product photograph of ONLY this single product.\n"
-        "- Background: heavily blurred dark matte gaming desk with subtle cyan/purple RGB "
-        "glow far behind, strong bokeh.\n"
-        "- Soft studio key light, gentle rim light, realistic reflections on the product.\n"
-        "- 50mm macro lens, f/2.8, razor sharp focus on the product, 1:1 square.\n"
-        "- STRICTLY NO monitors, NO keyboards, NO desks in focus, NO text, NO logos, "
-        "NO watermarks, NO people, NO hands, NO notebooks, NO pens, NO cups.\n"
-        "Return ONLY the prompt text."
+        "- The image MUST show the physical electronic product itself as an isolated studio object, "
+        "large, sharp, centered and occupying 65-75% of the frame.\n"
+        "- It is an inanimate technical gadget / hardware device photo.\n"
+        "- Background: heavily blurred dark matte gaming desk with subtle cyan/purple RGB glow "
+        "far behind, strong bokeh.\n"
+        "- Soft studio key light, gentle rim light, realistic reflections on the product surface.\n"
+        "- 50mm macro lens, f/2.8, razor sharp focus on the product, 1:1 square composition.\n"
+        "- STRICTLY FORBIDDEN: no humans, no women, no men, no faces, no portraits, no characters, "
+        "no anime, no illustration, no cartoon, no hands, no monitors, no keyboards, no text, "
+        "no logos, no watermarks, no notebooks, no pens, no cups.\n"
+        "Return ONLY the prompt text, no quotes, no explanation."
     )
     try:
         response = client.models.generate_content(
             model=GEMINI_MODEL,
             contents=instruction,
             config=types.GenerateContentConfig(
-                temperature=0.7,
+                temperature=0.6,
                 max_output_tokens=300,
             ),
         )
         prompt = response.text.strip().strip('"').strip("'")
         if prompt:
-            return prompt
+            low = prompt.lower()
+            if any(bad in re.findall(r"[a-z]+", low) for bad in FORBIDDEN_PROMPT_WORDS):
+                print("Gemini-Prompt enthielt verbotenes Motiv -> Standard-Prompt wird genutzt.")
+            else:
+                return prompt
     except Exception as e:
         print(f"Gemini Prompt-Fehler: {e}")
 
     desc = vision_description.strip() or f"{product_name} ({search_query})"
     return (
-        f"Close-up commercial studio product photo of ONLY {desc}, the product fills 70% of "
-        f"the frame and is razor sharp in the center. Heavily blurred dark gaming desk with "
-        f"subtle cyan and purple RGB glow far in the background, strong bokeh, soft studio key "
-        f"light, gentle rim light, 50mm macro lens, f/2.8, 1:1 square, no monitors, no keyboards, "
-        f"no text, no logos, no people, no hands."
+        f"Commercial studio product photograph of a single inanimate electronic device: {desc}. "
+        f"The device is large, centered, razor sharp, occupying 70% of the frame on a dark matte "
+        f"gaming desk with heavily blurred cyan and purple RGB glow in the far background, strong "
+        f"bokeh, soft studio key light, gentle rim light, 50mm macro lens, f/2.8, 1:1 square. "
+        f"Strictly no humans, no faces, no portraits, no anime, no illustration, no text, no logos, "
+        f"no monitors, no keyboards, no hands."
     )
 
 
 # ---------------------------------------------------------------------------
-# Step 3b: Qualitätsprüfung + Wasserzeichen-Entfernung
+# Step 3b: Lokale Prüfung + Caption/Bild-Abgleich durch Gemini Vision
 # ---------------------------------------------------------------------------
-def is_usable_product_image(img: Image.Image) -> bool:
+def is_usable_product_image_local(img: Image.Image) -> bool:
     try:
         gray = img.convert("L")
         w, h = gray.size
@@ -234,48 +265,114 @@ def is_usable_product_image(img: Image.Image) -> bool:
         stat = ImageStat.Stat(center)
         stddev = stat.stddev[0]
         mean = stat.mean[0]
-        print(f"Bildprüfung: mean={mean:.1f}, stddev={stddev:.1f}")
+        print(f"Lokale Bildprüfung: mean={mean:.1f}, stddev={stddev:.1f}")
         if mean < 15:
             print("Bildprüfung: Bild ist fast schwarz -> unbrauchbar.")
             return False
         if stddev < 18:
             print("Bildprüfung: Zu wenig Kontrast/Details -> unbrauchbar.")
             return False
+
+        # Grobe Hautton-Erkennung im Zentrum (Absicherung gegen Porträts)
+        rgb = img.convert("RGB")
+        cw, ch = rgb.size
+        center_rgb = rgb.crop((cw // 3, ch // 4, 2 * cw // 3, 3 * ch // 4)).resize((64, 64))
+        pixels = list(center_rgb.getdata())
+        skin_like = 0
+        for r, g, b in pixels:
+            if r > 95 and g > 40 and b > 20 and (r > g > b) and (r - g) > 15 and (r - b) > 30:
+                skin_like += 1
+        skin_ratio = skin_like / max(1, len(pixels))
+        print(f"Hautton-Anteil im Zentrum: {skin_ratio:.2f}")
+        if skin_ratio > 0.28:
+            print("Bildprüfung: Zu viele Hauttöne -> vermutlich Person/Porträt, verworfen.")
+            return False
         return True
     except Exception as e:
-        print(f"Bildprüfung Fehler: {e}")
+        print(f"Lokale Bildprüfung Fehler: {e}")
         return True
+
+
+def verify_image_matches_caption(
+    client: genai.Client,
+    img: Image.Image,
+    caption: str,
+    product_name: str,
+    search_query: str,
+) -> bool:
+    """
+    Pflicht-Prüfung: Schickt das fertige Bild + die geplante Instagram-Caption an Gemini.
+    Gemini muss bestätigen, dass das Bild exakt das beworbene Produkt zeigt und
+    keine Person / kein Porträt / keine Illustration ist.
+    Rückgabe: True nur bei eindeutigem MATCH: YES.
+    """
+    try:
+        buf = io.BytesIO()
+        img.convert("RGB").resize((640, 640)).save(buf, format="JPEG", quality=85)
+        image_part = types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
+
+        check_prompt = (
+            "You are a strict quality gate for an Instagram affiliate post.\n"
+            "Below you see an image and the EXACT caption that will be posted with it.\n\n"
+            f"CAPTION:\n{caption}\n\n"
+            f"PRODUCT NAME: {product_name}\n"
+            f"SEARCH TERM: {search_query}\n\n"
+            "Check carefully:\n"
+            "1. Does the image show the SAME product that the caption advertises "
+            "(matching product type, shape and purpose)?\n"
+            "2. Does the image show a single inanimate electronic/tech product as the main subject?\n"
+            "3. Is there NO person, NO human face, NO portrait, NO anime/illustration character?\n"
+            "4. Is the image NOT a generic stock scene (like notebook, coffee cup, empty desk, monitor)?\n\n"
+            "Answer in EXACTLY this format (two lines):\n"
+            "MATCH: YES or NO\n"
+            "REASON: <short explanation in English, max 15 words>"
+        )
+
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[image_part, check_prompt],
+            config=types.GenerateContentConfig(
+                temperature=0.0,
+                max_output_tokens=60,
+            ),
+        )
+        text = (response.text or "").strip()
+        print(f"Gemini Caption-Bild-Abgleich:\n{text}")
+
+        m = re.search(r"MATCH:\s*(YES|NO)", text, re.IGNORECASE)
+        if not m:
+            print("Abgleich: Kein klares MATCH-Feld -> sicherheitshalber verworfen.")
+            return False
+        return m.group(1).upper() == "YES"
+    except Exception as e:
+        print(f"Gemini Abgleich Fehler: {e}")
+        return False
 
 
 def strip_pollinations_watermark(img: Image.Image) -> Image.Image:
     """
-    Entfernt das 'pollinations.ai'-Wasserzeichen unten rechts zuverlässig:
-    1) Prüft, ob im unteren rechten Randbereich ein heller Schriftzug/Logo-Kontrast liegt.
-    2) Schneidet in dem Fall den unteren Randstreifen ab und skaliert sauber auf 1080x1080.
-    3) Zusätzlich wird die äußerste Ecke leicht abgedunkelt/überblendet, falls Reste bleiben.
+    Entfernt das 'pollinations.ai'-Wasserzeichen unten rechts IMMER zuverlässig:
+    - schneidet standardmäßig den unteren Randstreifen ab (ca. 9%)
+    - entfernt zusätzlich die rechte untere Ecke per sanfter Überblendung
+    - skaliert danach zentriert auf 1080x1080
     """
     rgb = img.convert("RGB")
     w, h = rgb.size
 
-    # Region unten rechts (ca. 28% Breite x 9% Höhe)
-    rw = max(40, int(w * 0.30))
-    rh = max(30, int(h * 0.10))
-    corner = rgb.crop((w - rw, h - rh, w, h))
-    gray = corner.convert("L")
-    stat = ImageStat.Stat(gray)
-    corner_mean = stat.mean[0]
-    corner_std = stat.stddev[0]
-    print(f"Pollinations-Eckprüfung: mean={corner_mean:.1f}, stddev={corner_std:.1f}")
+    # Immer unteren Streifen abschneiden (Wasserzeichen sitzt dort)
+    cut = max(48, int(h * 0.095))
+    rgb = rgb.crop((0, 0, w, h - cut))
+    print(f"Pollinations-Wasserzeichen: {cut}px unten abgeschnitten.")
 
-    # Wenn dort helle Schrift/Kontrast sichtbar ist -> unteren Streifen abschneiden
-    cropped = False
-    if corner_mean > 45 or corner_std > 22:
-        cut = max(36, int(h * 0.085))  # ca. 8.5% unten abschneiden
-        rgb = rgb.crop((0, 0, w, h - cut))
-        cropped = True
-        print(f"Pollinations-Wasserzeichen erkannt -> {cut}px unten abgeschnitten.")
+    # Zusätzlich rechte untere Ecke leicht überblenden/abdunkeln
+    overlay = Image.new("RGBA", rgb.size, (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+    ow, oh = rgb.size
+    odraw.rectangle((int(ow * 0.72), int(oh * 0.90), ow, oh), fill=(6, 8, 12, 200))
+    overlay = overlay.filter(ImageFilter.GaussianBlur(40))
+    rgb = Image.alpha_composite(rgb.convert("RGBA"), overlay).convert("RGB")
 
-    # Immer quadratisch zuschneiden (zentriert) und auf 1080x1080 bringen
+    # Quadratisch zentrieren & auf 1080x1080 skalieren
     nw, nh = rgb.size
     side = min(nw, nh)
     left = (nw - side) // 2
@@ -283,14 +380,6 @@ def strip_pollinations_watermark(img: Image.Image) -> Image.Image:
     rgb = rgb.crop((left, top, left + side, top + side))
     if side != 1080:
         rgb = rgb.resize((1080, 1080), Image.LANCZOS)
-
-    # Zusätzliche Sicherheit: untere rechte Ecke sanft abdunkeln/überblenden
-    overlay = Image.new("RGBA", (1080, 1080), (0, 0, 0, 0))
-    odraw = ImageDraw.Draw(overlay)
-    if cropped:
-        odraw.rectangle((820, 980, 1080, 1080), fill=(8, 10, 14, 170))
-    overlay = overlay.filter(ImageFilter.GaussianBlur(28))
-    rgb = Image.alpha_composite(rgb.convert("RGBA"), overlay).convert("RGB")
     return rgb
 
 
@@ -328,9 +417,7 @@ def generate_image_pollinations_flux(prompt: str) -> Optional[Image.Image]:
         if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image"):
             img = Image.open(io.BytesIO(resp.content)).convert("RGB")
             print("Pollinations FLUX Backup erfolgreich.")
-            # Wasserzeichen sofort entfernen
-            img = strip_pollinations_watermark(img)
-            return img
+            return strip_pollinations_watermark(img)
         print(f"Pollinations FLUX Fehler: HTTP {resp.status_code}")
         return None
     except Exception as e:
@@ -476,10 +563,11 @@ def search_pixabay_product_strict(search_query: str) -> Optional[bytes]:
             if any(
                 bad in tags
                 for bad in [
-                    "notebook", "pen", "pencil", "coffee", "cup", "stationery",
-                    "paper", "office desk", "white background", "isolated",
+                    "woman", "man", "girl", "boy", "person", "people", "portrait",
+                    "face", "model", "notebook", "pen", "pencil", "coffee", "cup",
+                    "stationery", "paper", "office desk", "white background", "isolated",
                     "car", "vehicle", "electric vehicle", "charging station",
-                    "monitor", "keyboard", "laptop screen", "silhouette",
+                    "monitor", "keyboard", "laptop screen", "silhouette", "anime",
                 ]
             ):
                 continue
@@ -598,12 +686,20 @@ def main() -> int:
         description = describe_product_image(client, product_image_bytes)
         print(f"Vision description: {description[:160]}...")
 
-    # --- Step 3: Bildgenerierung ---
+    # Caption früh bauen, damit der Gemini-Abgleich sie prüfen kann
+    caption = build_caption(product_name, features)
+
+    # --- Step 3: Bildgenerierung mit Caption/Bild-Gate ---
     final_image: Optional[Image.Image] = None
 
     # PRIORITÄT 1: Echtes Amazon-Produktbild auf dunklen RGB-Desk komponieren
     if product_image_bytes is not None:
-        final_image = composite_real_product_on_dark_desk(product_image_bytes)
+        candidate = composite_real_product_on_dark_desk(product_image_bytes)
+        if candidate is not None:
+            if verify_image_matches_caption(client, candidate, caption, product_name, search_query):
+                final_image = candidate
+            else:
+                print("Amazon-Composite hat Caption-Abgleich nicht bestanden -> verworfen.")
 
     # PRIORITÄT 2: HuggingFace FLUX
     if final_image is None:
@@ -612,22 +708,28 @@ def main() -> int:
         )
         print(f"FLUX Prompt: {flux_prompt[:220]}...")
         candidate = generate_image_hf(flux_prompt)
-        if candidate is not None and is_usable_product_image(candidate):
-            final_image = candidate
+        if candidate is not None and is_usable_product_image_local(candidate):
+            if verify_image_matches_caption(client, candidate, caption, product_name, search_query):
+                final_image = candidate
+            else:
+                print("HF-Bild hat Caption-Abgleich nicht bestanden -> verworfen.")
         elif candidate is not None:
-            print("HF-Bild war unbrauchbar -> verwerfe es.")
+            print("HF-Bild war lokal unbrauchbar -> verworfen.")
 
-    # PRIORITÄT 3: Pollinations FLUX Backup (inkl. Wasserzeichen-Entfernung)
+    # PRIORITÄT 3: Pollinations FLUX Backup
     if final_image is None:
         flux_prompt = build_flux_prompt_gemini(
             client, product_name, search_query, niche, description
         )
         print("Versuche Pollinations FLUX Backup...")
         candidate = generate_image_pollinations_flux(flux_prompt)
-        if candidate is not None and is_usable_product_image(candidate):
-            final_image = candidate
+        if candidate is not None and is_usable_product_image_local(candidate):
+            if verify_image_matches_caption(client, candidate, caption, product_name, search_query):
+                final_image = candidate
+            else:
+                print("Pollinations-Bild hat Caption-Abgleich nicht bestanden -> verworfen.")
         elif candidate is not None:
-            print("Pollinations-Bild war unbrauchbar -> verwerfe es.")
+            print("Pollinations-Bild war lokal unbrauchbar -> verworfen.")
 
     # PRIORITÄT 4: Strenger Pixabay-Fallback
     if final_image is None:
@@ -635,12 +737,14 @@ def main() -> int:
         pix_bytes = search_pixabay_product_strict(search_query)
         if pix_bytes is not None:
             candidate = Image.open(io.BytesIO(pix_bytes)).convert("RGB")
-            if is_usable_product_image(candidate):
+            if is_usable_product_image_local(candidate) and verify_image_matches_caption(
+                client, candidate, caption, product_name, search_query
+            ):
                 final_image = candidate
 
     if final_image is None:
         print(
-            "ERROR: Kein passendes Produktbild erzeugbar/gefunden. "
+            "ERROR: Kein Bild hat den Gemini-Caption/Bild-Abgleich bestanden. "
             "Abbruch, damit kein unpassendes Bild gepostet wird.",
             file=sys.stderr,
         )
@@ -664,9 +768,7 @@ def main() -> int:
         return 1
 
     # --- Step 4: Instagram Upload ---
-    caption = build_caption(product_name, features)
     print(f"Caption ({len(caption)} chars): {caption}")
-
     success = upload_to_instagram(str(image_path), caption, amazon_link)
     return 0 if success else 1
 
